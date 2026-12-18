@@ -8,7 +8,7 @@ import (
     "time"
 
     "github.com/go-basic/uuid"
-    "github.com/go-redis/redis/v8"
+    "github.com/redis/go-redis/v9"
 )
 
 // 将 REDIS_LOCK_TEST_ADDR 设置为独立的本地回环地址 Redis，以执行真实 Lua 脚本。

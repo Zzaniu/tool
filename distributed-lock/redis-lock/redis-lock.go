@@ -9,7 +9,7 @@ import (
 
     distributed_lock "github.com/Zzaniu/tool/distributed-lock"
     "github.com/go-basic/uuid"
-    "github.com/go-redis/redis/v8"
+    "github.com/redis/go-redis/v9"
 )
 
 const (

@@ -12,7 +12,7 @@ import (
     "time"
 
     distributed_lock "github.com/Zzaniu/tool/distributed-lock"
-    "github.com/go-redis/redis/v8"
+    "github.com/redis/go-redis/v9"
 )
 
 type lockEntry struct {
@@ -60,46 +60,50 @@ func scriptKind(cmd *redis.Cmd) string {
     return "unknown"
 }
 
-func (s *lockStore) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
-    return ctx, errors.New("intercepted by lock test")
+func (s *lockStore) DialHook(next redis.DialHook) redis.DialHook {
+    return func(ctx context.Context, network, addr string) (net.Conn, error) {
+        return nil, errors.New("unit tests must not connect to Redis")
+    }
 }
 
-func (s *lockStore) AfterProcess(ctx context.Context, command redis.Cmder) error {
-    cmd, ok := command.(*redis.Cmd)
-    if !ok {
-        command.SetErr(fmt.Errorf("unexpected command: %s", command.Name()))
-        return nil
-    }
-    cmd.SetErr(nil)
-    if ctx.Err() != nil {
-        cmd.SetErr(ctx.Err())
-        return nil
-    }
-    kind := scriptKind(cmd)
-    s.mu.Lock()
-    s.calls[kind]++
-    s.mu.Unlock()
-    if s.before != nil {
-        if err := s.before(ctx, kind, cmd); err != nil {
-            cmd.SetErr(err)
-            return nil
+func (s *lockStore) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+    return func(ctx context.Context, command redis.Cmder) error {
+        cmd, ok := command.(*redis.Cmd)
+        if !ok {
+            err := fmt.Errorf("unexpected command: %s", command.Name())
+            command.SetErr(err)
+            return err
         }
-    }
-    s.execute(cmd)
-    if s.after != nil {
-        if err := s.after(ctx, kind, cmd); err != nil {
+        cmd.SetErr(nil)
+        if err := ctx.Err(); err != nil {
             cmd.SetErr(err)
+            return err
         }
+        kind := scriptKind(cmd)
+        s.mu.Lock()
+        s.calls[kind]++
+        s.mu.Unlock()
+        if s.before != nil {
+            if err := s.before(ctx, kind, cmd); err != nil {
+                cmd.SetErr(err)
+                return err
+            }
+        }
+        s.execute(cmd)
+        if s.after != nil {
+            if err := s.after(ctx, kind, cmd); err != nil {
+                cmd.SetErr(err)
+                return err
+            }
+        }
+        return cmd.Err()
     }
-    return nil
 }
 
-func (s *lockStore) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
-    return ctx, errors.New("pipelines are not supported by lock tests")
-}
-
-func (s *lockStore) AfterProcessPipeline(context.Context, []redis.Cmder) error {
-    return errors.New("pipelines are not supported by lock tests")
+func (s *lockStore) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+    return func(ctx context.Context, cmds []redis.Cmder) error {
+        return errors.New("pipelines are not supported by lock tests")
+    }
 }
 
 func (s *lockStore) execute(cmd *redis.Cmd) {

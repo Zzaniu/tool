@@ -1,22 +1,26 @@
-// Package redis_cache
+// Package redis_cache 提供旧版基于 -410 软删除标记的 Redis 缓存实现。
+//
+// Deprecated: 该实现存在 -410 旧值覆盖与单次操作限制等已知缺陷，仅保留用于兼容历史服务，
+// 新业务及升级迁移请使用 github.com/Zzaniu/tool/cache/v2/redis-cache。
+//
 // TODO: 这个方案有问题, 无法完全解决旧值被写入的风险.
 //  具体如下:
 //  1. A执行get,没有命中缓存, 执行f()去DB获取数据, 这个过程假设比较久
 //  2. B执行store写入缓存, 发现不一致, 设置为-410
 //  3. C执行get, 发现是-410, 直接删除缓存
 //  4. A执行完f(), 将旧数据写入缓存
-//  解决方案: 不再使用-410, 加一个channel异步进行延迟双删
+//  解决方案: 已在 cache/v2/redis-cache 中移除 -410 并支持标准 Cache-Aside 与可选异步延迟双删
 package redis_cache
 
 import (
     "context"
     "fmt"
-    "math/rand"
+    randv2 "math/rand/v2"
     "time"
 
     "github.com/Zzaniu/tool/cache"
     "github.com/Zzaniu/tool/zlog"
-    "github.com/go-redis/redis/v8"
+    "github.com/redis/go-redis/v9"
     "golang.org/x/sync/singleflight"
     "golang.org/x/xerrors"
 )
@@ -65,12 +69,13 @@ var (
 type redisCache struct {
     singleFlight singleflight.Group
     client       redis.Cmdable
-    random       *rand.Rand
 }
 
-// NewRedisCache 实例化一个缓存结构
+// NewRedisCache 实例化一个旧版缓存结构。
+//
+// Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
 func NewRedisCache(client redis.Cmdable) cache.Cache {
-    return &redisCache{client: client, random: rand.New(rand.NewSource(time.Now().UnixNano()))}
+    return &redisCache{client: client}
 }
 
 // randomSecond100 10-100以内的随机时间秒
@@ -78,9 +83,9 @@ func (r *redisCache) randomSecond100() time.Duration {
     return time.Second * time.Duration(r.random100())
 }
 
-// random100 10-100以内的随机数
+// random100 10-100以内的随机数（使用并发安全的 math/rand/v2 避免并发竞态 panic）
 func (r *redisCache) random100() int {
-    return redisExpireBase + r.random.Intn(90)
+    return redisExpireBase + randv2.IntN(90)
 }
 
 // store 存储 value, 使用 lua 脚本去处理, 不允许缓存不设置过期时间
