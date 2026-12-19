@@ -142,13 +142,14 @@ func (s *SyncSet[T]) Elements() []T {
     return snapshot
 }
 
+// Iter 基于当前集合快照遍历元素并在锁外执行回调，允许回调内安全修改集合；
+// 回调返回非 nil 错误时提前终止遍历并返回该错误。
 func (s *SyncSet[T]) Iter(fn func(key T) error) error {
     if s == nil || fn == nil {
         return nil
     }
-    s.RLock()
-    defer s.RUnlock()
-    for key := range s.M {
+    snapshot := s.Elements()
+    for _, key := range snapshot {
         if err := fn(key); err != nil {
             return err
         }

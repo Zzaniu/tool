@@ -15,9 +15,9 @@
 - **引用计数 Singleflight**：
   - 同 key 并发回源只触发一次 `loader`，写回选项（`Timeout`/`RandomTimeout`/`NotFoundTTL`）以首个进入 flight 的调用为准；
   - 单个调用方取消不会中断其他等待方，仅当所有等待方都取消或达到 `flightTimeout` 上限时才取消在途 `loader`；
-  - 默认 `flightTimeout` 为 `30s`（保障 `loader` 始终可读取 `ctx.Deadline()` 并防止无限挂起），传入 `WithFlightTimeout(0)` 可显式关闭上限；
+  - 默认 `flightTimeout` 为 `30s`（保障 `loader` 始终可读取 `ctx.Deadline()`；通过单一超时源与 `finishOnce` 统一结果提交，确保同轮未主动取消的等待方拿到一致结果；达到超时时立即释放等待方返回 `context.DeadlineExceeded` 并允许同 key 启动新一轮回源）。若回源或写回恰好在超时临界点完成，以先提交的结果为准（同轮未主动取消的等待方始终拿到完全一致的结果）；写回前若已观察到取消/超时会跳过写回；若超时发生在 Redis 写命令已发往服务端之后，调用方收到超时也不能保证该命令未在服务端生效。**调用方责任**：等待方超时返回与 `loader` 实际退出是两个独立事件，`loader` 应将收到的 `ctx` 传给数据库或下游请求并在阻塞等待时响应取消（对不支持取消的操作需自行设置超时），否则同一 key 反复超时重试会持续累积后台阻塞协程。传入 `WithFlightTimeout(0)` 可显式关闭上限；
   - 自动恢复 `loader` panic，避免等待方死锁。
-- **并发安全随机抖动**：使用 `math/rand/v2` 在 `[0, RandomTimeout)` 范围内附加随机过期时间，避免缓存雪崩。
+- **并发安全随机抖动**：使用 `math/rand/v2` 在 `[0, RandomTimeout)` 范围内附加随机过期时间，避免缓存雪崩。**实例级与调用级差异**：未在单次调用中显式传 `cache.WithRandomTimeout` 时，实例级默认抖动（默认 `90s` 或通过 `WithDefaultRandomTimeout` 配置）自动收敛在基础 TTL 的 `20%` 以内（例如基础 TTL 为 `5s`、实例级默认抖动为 `3s` 时，实际附加抖动 `< 1s`）；单次调用显式传 `cache.WithRandomTimeout(3*time.Second)` 时不受 20% 限制（附加 `< 3s`），显式传 `cache.WithRandomTimeout(0)` 可关闭抖动。
 - **故障策略与默认告警**：
   - 回源成功后写回 Redis 失败：不丢弃已获取的数据，正常返回业务值并通过 `onError` 上报错误；
   - 读取 Redis 失败：默认直接返回错误防止 DB 雪崩，可通过 `WithFallbackOnCacheError(true)` 按实例或单次调用开启降级回源；
@@ -27,7 +27,7 @@
   - 正常业务值原样明文存储；若写入值与占位符冲突，`Set` 返回 `cache.ErrPlaceholderConflict`，`Get` 跳过回写并通过 `onError` 上报。
 - **结构化批量操作（Cluster 兼容）**：
   - `MGet` 返回 `map[string]cache.Item`，明确区分 `Hit()` / `Miss()` / `NotFound()`；自动去重、自动按 `batchSize` 分批，底层采用 Pipeline 兼容单机与 Redis Cluster。作为只读操作，任一 key/批次失败时返回 `(nil, err)`，防止调用方误用残缺结果。
-  - `MDel` 自动去重与分批删除，返回实际删除数量；由于删除具有不可逆副作用，中途出错时返回已删除数量及错误。
+  - `MDel` 自动去重与分批删除，返回已确认删除的数量；中途某条命令失败时仍会统计本批其余已确认删除的数量并对执行成功的 key（含返回 0）投递延迟双删，网络异常导致结果未知时计数仅覆盖已确认部分。
 - **可选异步延迟双删与 `Close(ctx)` 生命周期**：
   - 延迟双删默认关闭（不启动任何后台协程）。**注意**：若业务写路径为“更新 DB → `Del`”且未开启延迟双删，在并发慢回源场景下，`Get` 的 `SetNX` 仍可能将旧值写回并驻留至 TTL 到期；此类写路径建议开启 `WithDelayedDoubleDelete(delay)`（`delay` 应大于常规 DB 回源耗时）或配置较短默认 TTL。
   - 开启延迟双删后，只要首次 `Del`/`MDel` 命令执行成功即向有界队列投递二次删除任务（即使本次 `deleted == 0` 也会入队，用于清理“原本无缓存、在途慢回源即将写入旧值”的竞态窗口）；队列满时非阻塞丢弃并通过 `onError` 上报 `cache.ErrDelayedQueueFull`。

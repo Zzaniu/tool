@@ -90,7 +90,10 @@ func WithDefaultTimeout(d time.Duration) Option {
     }
 }
 
-// WithDefaultRandomTimeout 设置默认随机抖动上限，实际附加时长在 [0, d) 内随机取值；0 表示关闭随机抖动。
+// WithDefaultRandomTimeout 设置实例级默认随机抖动上限；0 表示默认关闭随机抖动。
+// 注意：未在单次调用中显式传 cache.WithRandomTimeout 时，默认抖动会自动收敛在本次基础 TTL 的 20% 以内
+// （例如基础 TTL 为 5s、实例级默认抖动设为 3s 时，实际附加抖动在 [0, 1s)）；
+// 若单次调用显式传 cache.WithRandomTimeout(3*time.Second) 则不受 20% 限制（附加 [0, 3s)），传 0 可关闭抖动。
 func WithDefaultRandomTimeout(d time.Duration) Option {
     return func(c *config) {
         c.defaultRandomTimeout = d
@@ -223,15 +226,22 @@ func NewRedisCache(client redis.Cmdable, opts ...Option) cache.Cache {
     return r
 }
 
-func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, opts ...cache.Opts) (string, error) {
+func (r *redisCache) checkReady(ctx context.Context) error {
     if r.client == nil {
-        return "", cache.ErrInvalidClient
+        return cache.ErrInvalidClient
     }
     if ctx == nil {
-        return "", cache.ErrInvalidContext
+        return cache.ErrInvalidContext
     }
     if r.closed.Load() {
-        return "", cache.ErrClosed
+        return cache.ErrClosed
+    }
+    return nil
+}
+
+func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, opts ...cache.Opts) (string, error) {
+    if err := r.checkReady(ctx); err != nil {
+        return "", err
     }
     if key == "" {
         return "", cache.ErrInvalidKey
@@ -240,7 +250,7 @@ func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, o
         return "", cache.ErrInvalidLoader
     }
 
-    timeout, randomTimeout, notFoundTTL, fallback, err := r.resolveOptions(opts...)
+    callOpt, err := r.resolveOptions(opts...)
     if err != nil {
         return "", err
     }
@@ -255,7 +265,7 @@ func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, o
 
     if !errors.Is(err, redis.Nil) {
         wrapped := fmt.Errorf("redis cache get %q: %w", key, err)
-        if !fallback {
+        if !callOpt.FallbackOnCacheErr {
             return "", wrapped
         }
         r.reportError(ctx, wrapped)
@@ -264,10 +274,14 @@ func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, o
     // 同 key 并发回源会合并到首个触发 flight 的调用上，写回 TTL / NotFoundTTL 以首个调用选项为准。
     return r.flight.Do(ctx, key, r.cfg.flightTimeout, func(flightCtx context.Context) (string, error) {
         loaded, loadErr := loader(flightCtx)
+        // 若回源期间 flight 已超时或全员取消，放弃写回缓存，防止迟到的旧任务污染缓存。
+        if ctxErr := flightCtx.Err(); ctxErr != nil {
+            return "", ctxErr
+        }
         if loadErr != nil {
             if errors.Is(loadErr, cache.ErrNotFound) {
-                if notFoundTTL > 0 && r.cfg.notFoundPlaceholder != "" {
-                    nfTTL := computeNotFoundTTL(notFoundTTL, randomTimeout)
+                if callOpt.NotFoundTTL > 0 && r.cfg.notFoundPlaceholder != "" {
+                    nfTTL := computeNotFoundTTL(callOpt.NotFoundTTL, callOpt.RandomTimeout)
                     // 使用 SetNX 避免慢回源的空占位覆盖并发 Set 写入的有效新值。
                     if setErr := r.client.SetNX(flightCtx, key, r.cfg.notFoundPlaceholder, nfTTL).Err(); setErr != nil {
                         r.reportError(flightCtx, fmt.Errorf("redis cache setnx not-found placeholder %q: %w", key, setErr))
@@ -283,7 +297,7 @@ func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, o
             return loaded, nil
         }
 
-        ttl := computeTTL(timeout, randomTimeout)
+        ttl := computeTTL(callOpt.Timeout, callOpt.RandomTimeout)
         // 使用 SetNX 避免慢回源旧值覆盖并发 Set 写入的新值；主动刷新请使用 Set。
         if setErr := r.client.SetNX(flightCtx, key, loaded, ttl).Err(); setErr != nil {
             r.reportError(flightCtx, fmt.Errorf("redis cache setnx %q: %w", key, setErr))
@@ -293,20 +307,14 @@ func (r *redisCache) Get(ctx context.Context, key string, loader cache.Loader, o
 }
 
 func (r *redisCache) Set(ctx context.Context, key string, value string, opts ...cache.Opts) error {
-    if r.client == nil {
-        return cache.ErrInvalidClient
-    }
-    if ctx == nil {
-        return cache.ErrInvalidContext
-    }
-    if r.closed.Load() {
-        return cache.ErrClosed
+    if err := r.checkReady(ctx); err != nil {
+        return err
     }
     if key == "" {
         return cache.ErrInvalidKey
     }
 
-    timeout, randomTimeout, _, _, err := r.resolveOptions(opts...)
+    callOpt, err := r.resolveOptions(opts...)
     if err != nil {
         return err
     }
@@ -315,7 +323,7 @@ func (r *redisCache) Set(ctx context.Context, key string, value string, opts ...
         return fmt.Errorf("redis cache set %q: %w", key, cache.ErrPlaceholderConflict)
     }
 
-    ttl := computeTTL(timeout, randomTimeout)
+    ttl := computeTTL(callOpt.Timeout, callOpt.RandomTimeout)
     if err := r.client.Set(ctx, key, value, ttl).Err(); err != nil {
         return fmt.Errorf("redis cache set %q: %w", key, err)
     }
@@ -325,14 +333,8 @@ func (r *redisCache) Set(ctx context.Context, key string, value string, opts ...
 // MGet 批量读取缓存并区分命中、未命中与 NotFound 空占位。
 // 作为只读操作，任一 key 或批次出错时返回 (nil, err)，避免调用方误用不完整结果。
 func (r *redisCache) MGet(ctx context.Context, keys ...string) (map[string]cache.Item, error) {
-    if r.client == nil {
-        return nil, cache.ErrInvalidClient
-    }
-    if ctx == nil {
-        return nil, cache.ErrInvalidContext
-    }
-    if r.closed.Load() {
-        return nil, cache.ErrClosed
+    if err := r.checkReady(ctx); err != nil {
+        return nil, err
     }
     if len(keys) == 0 {
         return map[string]cache.Item{}, nil
@@ -379,14 +381,8 @@ func (r *redisCache) MGet(ctx context.Context, keys ...string) (map[string]cache
 }
 
 func (r *redisCache) Del(ctx context.Context, key string) (bool, error) {
-    if r.client == nil {
-        return false, cache.ErrInvalidClient
-    }
-    if ctx == nil {
-        return false, cache.ErrInvalidContext
-    }
-    if r.closed.Load() {
-        return false, cache.ErrClosed
+    if err := r.checkReady(ctx); err != nil {
+        return false, err
     }
     if key == "" {
         return false, cache.ErrInvalidKey
@@ -403,17 +399,12 @@ func (r *redisCache) Del(ctx context.Context, key string) (bool, error) {
     return deleted > 0, nil
 }
 
-// MDel 批量删除缓存 key，返回实际删除数量。
-// 由于删除具有不可逆副作用，中途出错时返回已经删除的部分数量以及错误。
+// MDel 批量删除缓存 key，返回已确认删除的数量。
+// 中途出错时仍会累计本批其余已确认删除的数量并对执行成功的 key（含返回 0）投递延迟双删；
+// 若网络异常导致部分命令结果未知，计数仅覆盖已确认的结果。
 func (r *redisCache) MDel(ctx context.Context, keys ...string) (int64, error) {
-    if r.client == nil {
-        return 0, cache.ErrInvalidClient
-    }
-    if ctx == nil {
-        return 0, cache.ErrInvalidContext
-    }
-    if r.closed.Load() {
-        return 0, cache.ErrClosed
+    if err := r.checkReady(ctx); err != nil {
+        return 0, err
     }
     if len(keys) == 0 {
         return 0, nil
@@ -429,13 +420,13 @@ func (r *redisCache) MDel(ctx context.Context, keys ...string) (int64, error) {
         end := min(start+r.cfg.batchSize, len(uniqueKeys))
         chunk := uniqueKeys[start:end]
 
-        deleted, chunkErr := r.delChunk(ctx, chunk)
+        deleted, succeeded, chunkErr := r.delChunk(ctx, chunk, r.delayed != nil)
         totalDeleted += deleted
+        if r.delayed != nil && len(succeeded) > 0 {
+            r.delayed.Enqueue(ctx, succeeded)
+        }
         if chunkErr != nil {
             return totalDeleted, chunkErr
-        }
-        if r.delayed != nil {
-            r.delayed.Enqueue(ctx, chunk)
         }
     }
 
@@ -455,7 +446,7 @@ func (r *redisCache) Close(ctx context.Context) error {
     return r.delayed.Close(ctx)
 }
 
-func (r *redisCache) delChunk(ctx context.Context, keys []string) (int64, error) {
+func (r *redisCache) delChunk(ctx context.Context, keys []string, collectSucceeded bool) (int64, []string, error) {
     pipe := r.client.Pipeline()
     cmds := make([]*redis.IntCmd, len(keys))
     for i, key := range keys {
@@ -463,18 +454,31 @@ func (r *redisCache) delChunk(ctx context.Context, keys []string) (int64, error)
     }
 
     _, execErr := pipe.Exec(ctx)
-    var total int64
+    var (
+        total     int64
+        succeeded []string
+        firstErr  error
+    )
+    if collectSucceeded {
+        succeeded = make([]string, 0, len(keys))
+    }
     for i, cmd := range cmds {
         n, err := cmd.Result()
         if err != nil {
-            return total, fmt.Errorf("redis cache mdel %q: %w", keys[i], err)
+            if firstErr == nil {
+                firstErr = fmt.Errorf("redis cache mdel %q: %w", keys[i], err)
+            }
+            continue
         }
         total += n
+        if collectSucceeded {
+            succeeded = append(succeeded, keys[i])
+        }
     }
-    if execErr != nil {
-        return total, fmt.Errorf("redis cache mdel pipeline: %w", execErr)
+    if firstErr == nil && execErr != nil {
+        firstErr = fmt.Errorf("redis cache mdel pipeline: %w", execErr)
     }
-    return total, nil
+    return total, succeeded, firstErr
 }
 
 func (r *redisCache) execDelChunk(ctx context.Context, keys []string) error {
@@ -484,49 +488,41 @@ func (r *redisCache) execDelChunk(ctx context.Context, keys []string) error {
         }
         return nil
     }
-    _, err := r.delChunk(ctx, keys)
+    _, _, err := r.delChunk(ctx, keys, false)
     if err != nil {
         return fmt.Errorf("redis cache delayed mdel: %w", err)
     }
     return nil
 }
 
-func (r *redisCache) resolveOptions(opts ...cache.Opts) (time.Duration, time.Duration, time.Duration, bool, error) {
-    var callOpt cache.CallOption
+func (r *redisCache) resolveOptions(opts ...cache.Opts) (cache.CallOption, error) {
+    callOpt := cache.CallOption{
+        Timeout:            r.cfg.defaultTimeout,
+        RandomTimeout:      r.cfg.defaultRandomTimeout,
+        NotFoundTTL:        r.cfg.defaultNotFoundTTL,
+        FallbackOnCacheErr: r.cfg.fallbackOnCacheErr,
+    }
     for _, o := range opts {
         if o != nil {
             o(&callOpt)
         }
     }
 
-    timeout := r.cfg.defaultTimeout
-    if callOpt.HasTimeout {
-        timeout = callOpt.Timeout
+    if callOpt.Timeout < time.Millisecond {
+        return cache.CallOption{}, fmt.Errorf("%w: timeout must be >= 1ms", cache.ErrInvalidTTL)
     }
-    randomTimeout := r.cfg.defaultRandomTimeout
-    if callOpt.HasRandomTimeout {
-        randomTimeout = callOpt.RandomTimeout
+    if callOpt.RandomTimeout < 0 {
+        return cache.CallOption{}, fmt.Errorf("%w: random timeout must be >= 0", cache.ErrInvalidTTL)
     }
-    notFoundTTL := r.cfg.defaultNotFoundTTL
-    if callOpt.HasNotFoundTTL {
-        notFoundTTL = callOpt.NotFoundTTL
+    if callOpt.NotFoundTTL < 0 || (callOpt.NotFoundTTL > 0 && callOpt.NotFoundTTL < time.Millisecond) {
+        return cache.CallOption{}, fmt.Errorf("%w: not-found ttl must be 0 or >= 1ms", cache.ErrInvalidTTL)
     }
-    fallback := r.cfg.fallbackOnCacheErr
-    if callOpt.HasFallback {
-        fallback = callOpt.FallbackOnCacheErr
+    // 未显式指定 WithRandomTimeout 时，默认抖动收敛在基础 TTL 的 20% 以内，避免短缓存被默认 90s 抖动显著拉长。
+    if !callOpt.HasRandomTimeout && callOpt.RandomTimeout > 0 {
+        callOpt.RandomTimeout = min(callOpt.RandomTimeout, callOpt.Timeout/5)
     }
 
-    if timeout < time.Millisecond {
-        return 0, 0, 0, false, fmt.Errorf("%w: timeout must be >= 1ms", cache.ErrInvalidTTL)
-    }
-    if randomTimeout < 0 {
-        return 0, 0, 0, false, fmt.Errorf("%w: random timeout must be >= 0", cache.ErrInvalidTTL)
-    }
-    if notFoundTTL < 0 || (notFoundTTL > 0 && notFoundTTL < time.Millisecond) {
-        return 0, 0, 0, false, fmt.Errorf("%w: not-found ttl must be 0 or >= 1ms", cache.ErrInvalidTTL)
-    }
-
-    return timeout, randomTimeout, notFoundTTL, fallback, nil
+    return callOpt, nil
 }
 
 func (r *redisCache) isNotFoundPlaceholder(val string) bool {

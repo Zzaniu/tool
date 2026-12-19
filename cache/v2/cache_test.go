@@ -95,17 +95,17 @@ func TestCallOptions(t *testing.T) {
     } {
         fn(&opt)
     }
-    if !opt.HasTimeout || opt.Timeout != 5*time.Second {
-        t.Fatalf("Timeout = %v (has=%v), want 5s", opt.Timeout, opt.HasTimeout)
+    if opt.Timeout != 5*time.Second {
+        t.Fatalf("Timeout = %v, want 5s", opt.Timeout)
     }
     if !opt.HasRandomTimeout || opt.RandomTimeout != 2*time.Second {
         t.Fatalf("RandomTimeout = %v (has=%v), want 2s", opt.RandomTimeout, opt.HasRandomTimeout)
     }
-    if !opt.HasNotFoundTTL || opt.NotFoundTTL != 30*time.Second {
-        t.Fatalf("NotFoundTTL = %v (has=%v), want 30s", opt.NotFoundTTL, opt.HasNotFoundTTL)
+    if opt.NotFoundTTL != 30*time.Second {
+        t.Fatalf("NotFoundTTL = %v, want 30s", opt.NotFoundTTL)
     }
-    if !opt.HasFallback || !opt.FallbackOnCacheErr {
-        t.Fatalf("FallbackOnCacheErr = %v (has=%v), want true", opt.FallbackOnCacheErr, opt.HasFallback)
+    if !opt.FallbackOnCacheErr {
+        t.Fatalf("FallbackOnCacheErr = %v, want true", opt.FallbackOnCacheErr)
     }
 }
 

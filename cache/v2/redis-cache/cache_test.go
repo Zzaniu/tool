@@ -29,6 +29,7 @@ type fakeRedis struct {
     entries      map[string]fakeEntry
     getCalls     int
     setCalls     int
+    setAttempts  atomic.Int32
     delCalls     int
     pipeCalls    int
     lastTTLs     []time.Duration
@@ -61,6 +62,9 @@ func (f *fakeRedis) DialHook(next redis.DialHook) redis.DialHook {
 
 func (f *fakeRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
     return func(ctx context.Context, cmd redis.Cmder) error {
+        if strings.ToLower(cmd.Name()) == "set" || strings.ToLower(cmd.Name()) == "setnx" {
+            f.setAttempts.Add(1)
+        }
         if err := ctx.Err(); err != nil {
             cmd.SetErr(err)
             return err
@@ -1401,5 +1405,417 @@ func TestDelayedDeleteOnErrorReceivesUncanceledCtxAndConcurrentCloseAbort(t *tes
     }
     if err := <-longErrCh; !errors.Is(err, context.DeadlineExceeded) {
         t.Fatalf("long Close after short abort = %v, want DeadlineExceeded (must not return nil)", err)
+    }
+}
+
+func TestMDelPartialFailureCountsAndEnqueuesSucceededKeys(t *testing.T) {
+    ctx := context.Background()
+    store, client := newFakeRedis(t)
+    store.setRaw("A", "1", time.Minute)
+    store.setRaw("B", "2", time.Minute)
+    store.setRaw("C", "3", time.Minute)
+    // D does not exist initially (DEL succeeds returning 0)
+
+    midErr := errors.New("B failed")
+    var failB atomic.Bool
+    failB.Store(true)
+    store.beforeCmd = func(_ context.Context, cmd redis.Cmder) error {
+        if failB.Load() && strings.ToLower(cmd.Name()) == "del" && fmt.Sprint(cmd.Args()[1]) == "B" {
+            return midErr
+        }
+        return nil
+    }
+
+    c := NewRedisCache(client,
+        WithDelayedDoubleDelete(30*time.Millisecond),
+        WithOnError(nil),
+    )
+
+    deleted, err := c.MDel(ctx, "A", "B", "C", "D")
+    if !errors.Is(err, midErr) {
+        t.Fatalf("MDel err = %v, want %v", err, midErr)
+    }
+    if deleted != 2 {
+        t.Fatalf("MDel confirmed deleted = %d, want 2 (A and C)", deleted)
+    }
+
+    // Re-inject stale values on A, B, C, D to verify delayed delete removes A, C, D (not B)
+    failB.Store(false)
+    store.setRaw("A", "stale-A", time.Minute)
+    store.setRaw("B", "keep-B", time.Minute)
+    store.setRaw("C", "stale-C", time.Minute)
+    store.setRaw("D", "stale-D", time.Minute)
+
+    closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+    defer cancel()
+    if err := c.Close(closeCtx); err != nil {
+        t.Fatalf("Close failed: %v", err)
+    }
+    if store.hasKey("A") || store.hasKey("C") || store.hasKey("D") {
+        t.Fatalf("expected A, C, D deleted by delayed double delete (A=%v C=%v D=%v)",
+            store.hasKey("A"), store.hasKey("C"), store.hasKey("D"))
+    }
+    if !store.hasKey("B") {
+        t.Fatal("failed key B should not have been enqueued for delayed delete")
+    }
+}
+
+func TestFlightTimeoutUnblocksUncancelableLoaderAndSkipsLateWriteBack(t *testing.T) {
+    cases := []struct {
+        name    string
+        loadVal string
+        loadErr error
+    }{
+        {name: "late-normal-value", loadVal: "stale-from-old", loadErr: nil},
+        {name: "late-not-found-placeholder", loadVal: "", loadErr: cache.ErrNotFound},
+    }
+
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            store, client := newFakeRedis(t)
+            rc := NewRedisCache(client,
+                WithFlightTimeout(40*time.Millisecond),
+                WithNotFoundTTL(30*time.Second),
+                WithOnError(nil),
+            ).(*redisCache)
+
+            oldStarted := make(chan struct{})
+            releaseOld := make(chan struct{})
+
+            // 1. Old loader ignores ctx cancellation completely
+            oldErrCh := make(chan error, 1)
+            go func() {
+                _, err := rc.Get(context.Background(), "stuck-key", func(context.Context) (string, error) {
+                    close(oldStarted)
+                    <-releaseOld
+                    return tc.loadVal, tc.loadErr
+                })
+                oldErrCh <- err
+            }()
+            <-oldStarted
+
+            // Grab the active old flightCall so we can deterministically wait for its goroutine exit
+            rc.flight.mu.Lock()
+            oldCall := rc.flight.calls["stuck-key"]
+            rc.flight.mu.Unlock()
+            if oldCall == nil {
+                t.Fatal("expected active old flightCall")
+            }
+
+            // Waiter must unblock promptly with DeadlineExceeded
+            select {
+            case err := <-oldErrCh:
+                if !errors.Is(err, context.DeadlineExceeded) {
+                    t.Fatalf("stuck flight err = %v, want DeadlineExceeded", err)
+                }
+            case <-time.After(time.Second):
+                t.Fatal("waiter hung indefinitely on uncancellable loader")
+            }
+
+            // 2. Start new flight and pause its loader while cache is STILL EMPTY
+            newStarted := make(chan struct{})
+            releaseNew := make(chan struct{})
+            newResCh := make(chan string, 1)
+            newErrCh := make(chan error, 1)
+            go func() {
+                val, err := rc.Get(context.Background(), "stuck-key", func(context.Context) (string, error) {
+                    close(newStarted)
+                    <-releaseNew
+                    return "fresh-v2", nil
+                })
+                newResCh <- val
+                newErrCh <- err
+            }()
+            <-newStarted
+
+            // 3. Release old loader and wait deterministically until its flight goroutine fully exits
+            close(releaseOld)
+            select {
+            case <-oldCall.exited:
+            case <-time.After(time.Second):
+                t.Fatal("old flight goroutine did not exit")
+            }
+
+            // Verify ZERO write attempts (recorded before ProcessHook ctx.Err check) while cache is empty
+            if attempts := store.setAttempts.Load(); attempts != 0 {
+                t.Fatalf("late timed-out loader attempted %d Redis SET(s), want 0", attempts)
+            }
+            if store.hasKey("stuck-key") {
+                t.Fatal("cache must remain empty before new loader finishes")
+            }
+
+            // 4. Release new loader and verify only new value is written exactly once
+            close(releaseNew)
+            if err := <-newErrCh; err != nil {
+                t.Fatalf("new flight err = %v", err)
+            }
+            if val := <-newResCh; val != "fresh-v2" {
+                t.Fatalf("new flight val = %q, want fresh-v2", val)
+            }
+            if attempts := store.setAttempts.Load(); attempts != 1 {
+                t.Fatalf("total SET attempts = %d, want 1", attempts)
+            }
+            if _, sets, _, _ := store.stats(); sets != 1 {
+                t.Fatalf("total executed SET calls = %d, want 1", sets)
+            }
+            if cached, ok := store.getRaw("stuck-key"); !ok || cached != "fresh-v2" {
+                t.Fatalf("cached value = %q (ok=%v), want fresh-v2", cached, ok)
+            }
+        })
+    }
+}
+
+func waitForFlightWaiters(t *testing.T, rc *redisCache, key string, want int) *flightCall {
+    t.Helper()
+    deadline := time.Now().Add(time.Second)
+    for time.Now().Before(deadline) {
+        rc.flight.mu.Lock()
+        c := rc.flight.calls[key]
+        if c != nil && c.waiters == want {
+            rc.flight.mu.Unlock()
+            return c
+        }
+        rc.flight.mu.Unlock()
+        time.Sleep(time.Millisecond)
+    }
+    t.Fatalf("timed out waiting for %d waiters on key %q", want, key)
+    return nil
+}
+
+func TestFlightTimeoutConsistentResultAcrossWaiters(t *testing.T) {
+    type outcome struct {
+        val string
+        err error
+    }
+    const waiters = 8
+
+    // 1. Success commits first: all 8 waiters join same flight, 1 loader call, all receive value
+    t.Run("success-commits-first", func(t *testing.T) {
+        _, client := newFakeRedis(t)
+        rc := NewRedisCache(client, WithFlightTimeout(time.Second), WithOnError(nil)).(*redisCache)
+
+        var loaderCalls atomic.Int32
+        release := make(chan struct{})
+        results := make([]outcome, waiters)
+        var wg sync.WaitGroup
+        wg.Add(waiters)
+        for i := range waiters {
+            go func(idx int) {
+                defer wg.Done()
+                v, err := rc.Get(context.Background(), "k-ok", func(context.Context) (string, error) {
+                    loaderCalls.Add(1)
+                    <-release
+                    return "ok-value", nil
+                })
+                results[idx] = outcome{val: v, err: err}
+            }(i)
+        }
+
+        waitForFlightWaiters(t, rc, "k-ok", waiters)
+        close(release)
+        wg.Wait()
+
+        if got := loaderCalls.Load(); got != 1 {
+            t.Fatalf("loaderCalls = %d, want 1", got)
+        }
+        for i, r := range results {
+            if r.err != nil || r.val != "ok-value" {
+                t.Fatalf("waiter %d = (%q, %v), want (ok-value, nil)", i, r.val, r.err)
+            }
+        }
+    })
+
+    // 2. Timeout commits first: all 8 waiters join same flight, 1 loader call, all get DeadlineExceeded,
+    // and late old loader exit does not disturb a subsequent flight.
+    t.Run("timeout-commits-first", func(t *testing.T) {
+        _, client := newFakeRedis(t)
+        rc := NewRedisCache(client, WithFlightTimeout(40*time.Millisecond), WithOnError(nil)).(*redisCache)
+
+        var loaderCalls atomic.Int32
+        release := make(chan struct{})
+        results := make([]outcome, waiters)
+        var wg sync.WaitGroup
+        wg.Add(waiters)
+        for i := range waiters {
+            go func(idx int) {
+                defer wg.Done()
+                v, err := rc.Get(context.Background(), "k-timeout", func(context.Context) (string, error) {
+                    loaderCalls.Add(1)
+                    <-release
+                    return "too-late", nil
+                })
+                results[idx] = outcome{val: v, err: err}
+            }(i)
+        }
+
+        oldCall := waitForFlightWaiters(t, rc, "k-timeout", waiters)
+        wg.Wait()
+
+        if got := loaderCalls.Load(); got != 1 {
+            t.Fatalf("loaderCalls = %d, want 1", got)
+        }
+        for i, r := range results {
+            if !errors.Is(r.err, context.DeadlineExceeded) || r.val != "" {
+                t.Fatalf("waiter %d = (%q, %v), want (\"\", DeadlineExceeded)", i, r.val, r.err)
+            }
+        }
+
+        close(release)
+        <-oldCall.exited
+
+        // Subsequent flight works cleanly
+        if v, err := rc.Get(context.Background(), "k-timeout", func(context.Context) (string, error) {
+            return "recovered", nil
+        }); err != nil || v != "recovered" {
+            t.Fatalf("subsequent Get = (%q, %v), want (recovered, nil)", v, err)
+        }
+    })
+
+    // 3. Timeout occurs during write-back boundary: first-commit wins and all waiters observe identical result
+    t.Run("boundary-during-writeback-first-commit-wins", func(t *testing.T) {
+        store, client := newFakeRedis(t)
+        rc := NewRedisCache(client, WithFlightTimeout(50*time.Millisecond), WithOnError(nil)).(*redisCache)
+
+        inSet := make(chan struct{}, 1)
+        releaseSet := make(chan struct{})
+        var releaseSetOnce sync.Once
+        closeReleaseSet := func() { releaseSetOnce.Do(func() { close(releaseSet) }) }
+        defer closeReleaseSet()
+
+        store.beforeCmd = func(_ context.Context, cmd redis.Cmder) error {
+            if strings.ToLower(cmd.Name()) == "set" {
+                select {
+                case inSet <- struct{}{}:
+                default:
+                }
+                <-releaseSet
+            }
+            return nil
+        }
+
+        var loaderCalls atomic.Int32
+        releaseLoader := make(chan struct{})
+        var releaseLoaderOnce sync.Once
+        closeReleaseLoader := func() { releaseLoaderOnce.Do(func() { close(releaseLoader) }) }
+        defer closeReleaseLoader()
+
+        results := make([]outcome, waiters)
+        var wg sync.WaitGroup
+        wg.Add(waiters)
+        for i := range waiters {
+            go func(idx int) {
+                defer wg.Done()
+                v, err := rc.Get(context.Background(), "k-boundary", func(context.Context) (string, error) {
+                    loaderCalls.Add(1)
+                    <-releaseLoader
+                    return "db-val", nil
+                })
+                results[idx] = outcome{val: v, err: err}
+            }(i)
+        }
+
+        waitForFlightWaiters(t, rc, "k-boundary", waiters)
+        closeReleaseLoader()
+
+        select {
+        case <-inSet:
+        case <-time.After(time.Second):
+            closeReleaseSet()
+            wg.Wait()
+            t.Fatal("timed out waiting for flight to enter Redis SET write-back stage")
+        }
+
+        // Release SET right as timeout fires -> all waiters must get either ("db-val", nil) or ("", DeadlineExceeded)
+        time.Sleep(55 * time.Millisecond)
+        closeReleaseSet()
+        wg.Wait()
+
+        if got := loaderCalls.Load(); got != 1 {
+            t.Fatalf("loaderCalls = %d, want 1", got)
+        }
+        first := results[0]
+        validSuccess := first.err == nil && first.val == "db-val"
+        validTimeout := errors.Is(first.err, context.DeadlineExceeded) && first.val == ""
+        if !validSuccess && !validTimeout {
+            t.Fatalf("unexpected outcome: (%q, %v); want (\"db-val\", nil) or (\"\", DeadlineExceeded)", first.val, first.err)
+        }
+        for i := 1; i < waiters; i++ {
+            if results[i].val != first.val || !errors.Is(results[i].err, first.err) {
+                t.Fatalf("inconsistent waiter outcome: waiter0=(%q, %v) waiter%d=(%q, %v)",
+                    first.val, first.err, i, results[i].val, results[i].err)
+            }
+        }
+    })
+}
+
+func TestCloseAfterDrainRemainsNilEvenWithCanceledContext(t *testing.T) {
+    ctx := context.Background()
+    _, client := newFakeRedis(t)
+    c := NewRedisCache(client,
+        WithDelayedDoubleDelete(10*time.Millisecond),
+        WithOnError(nil),
+    )
+    if _, err := c.Del(ctx, "k-drain"); err != nil {
+        t.Fatalf("Del failed: %v", err)
+    }
+    if err := c.Close(ctx); err != nil {
+        t.Fatalf("initial Close failed: %v", err)
+    }
+
+    canceledCtx, cancel := context.WithCancel(ctx)
+    cancel()
+    for range 100 {
+        if err := c.Close(canceledCtx); err != nil {
+            t.Fatalf("Close(canceledCtx) after clean drain = %v, want nil", err)
+        }
+        if err := c.Close(ctx); err != nil {
+            t.Fatalf("Close(bg) after canceled Close = %v, want nil", err)
+        }
+    }
+}
+
+func TestDefaultRandomTimeoutCappedAt20PercentForShortTTL(t *testing.T) {
+    ctx := context.Background()
+    store, client := newFakeRedis(t)
+    c := NewRedisCache(client, WithOnError(nil)) // default random timeout is 90s
+
+    // Short 5s TTL without explicit WithRandomTimeout -> capped within [5s, 6s)
+    for i := range 20 {
+        key := fmt.Sprintf("short:%d", i)
+        if err := c.Set(ctx, key, "v", cache.WithTimeout(5*time.Second)); err != nil {
+            t.Fatalf("Set failed: %v", err)
+        }
+    }
+    store.mu.Lock()
+    shortTTLs := append([]time.Duration(nil), store.lastTTLs...)
+    store.lastTTLs = nil
+    store.mu.Unlock()
+    for _, ttl := range shortTTLs {
+        if ttl < 5*time.Second || ttl >= 6*time.Second {
+            t.Fatalf("short TTL %v exceeded 20%% default jitter cap [5s, 6s)", ttl)
+        }
+    }
+
+    // Explicit WithRandomTimeout(3s) overrides the 20% default cap
+    var sawAbove6s bool
+    for i := range 30 {
+        key := fmt.Sprintf("explicit:%d", i)
+        if err := c.Set(ctx, key, "v", cache.WithTimeout(5*time.Second), cache.WithRandomTimeout(3*time.Second)); err != nil {
+            t.Fatalf("Set explicit failed: %v", err)
+        }
+    }
+    store.mu.Lock()
+    explicitTTLs := append([]time.Duration(nil), store.lastTTLs...)
+    store.mu.Unlock()
+    for _, ttl := range explicitTTLs {
+        if ttl < 5*time.Second || ttl >= 8*time.Second {
+            t.Fatalf("explicit TTL %v out of [5s, 8s)", ttl)
+        }
+        if ttl >= 6*time.Second {
+            sawAbove6s = true
+        }
+    }
+    if !sawAbove6s {
+        t.Fatal("expected explicit WithRandomTimeout(3s) to exceed 20% cap")
     }
 }

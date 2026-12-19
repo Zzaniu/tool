@@ -66,13 +66,10 @@ type (
     // CallOption 描述单次 Get/Set 调用可覆盖的参数。
     CallOption struct {
         Timeout            time.Duration
-        HasTimeout         bool
         RandomTimeout      time.Duration
         HasRandomTimeout   bool
         NotFoundTTL        time.Duration
-        HasNotFoundTTL     bool
         FallbackOnCacheErr bool
-        HasFallback        bool
     }
 
     // Opts 修改单次 Get/Set 的调用选项。
@@ -109,7 +106,6 @@ type (
 func WithTimeout(timeout time.Duration) Opts {
     return func(opt *CallOption) {
         opt.Timeout = timeout
-        opt.HasTimeout = true
     }
 }
 
@@ -126,7 +122,6 @@ func WithRandomTimeout(randomTimeout time.Duration) Opts {
 func WithNotFoundTTL(ttl time.Duration) Opts {
     return func(opt *CallOption) {
         opt.NotFoundTTL = ttl
-        opt.HasNotFoundTTL = true
     }
 }
 
@@ -134,6 +129,5 @@ func WithNotFoundTTL(ttl time.Duration) Opts {
 func WithFallbackOnCacheError(enable bool) Opts {
     return func(opt *CallOption) {
         opt.FallbackOnCacheErr = enable
-        opt.HasFallback = true
     }
 }

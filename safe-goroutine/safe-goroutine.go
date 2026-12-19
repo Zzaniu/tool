@@ -145,12 +145,21 @@ func (s *safeGoroutine) Do() {
     s.flg |= isRan
     tasks := s.task
     limit := s.goroutineNum
+    usePool := len(tasks) > limit
+    // 在公布 isRan 状态前完成 WaitGroup 计数注册，避免并发调用 Wait() 时看到计数 0 提前返回。
+    if len(tasks) > 0 {
+        if !usePool {
+            s.wg.Add(len(tasks))
+        } else {
+            s.wg.Add(1 + limit)
+        }
+    }
     s.mu.Unlock()
 
     if len(tasks) == 0 {
         return
     }
-    if len(tasks) <= limit {
+    if !usePool {
         s.do(tasks)
     } else {
         s.do2(tasks, limit)
@@ -172,7 +181,6 @@ func (s *safeGoroutine) runTask(t task) error {
 
 func (s *safeGoroutine) do(tasks []task) {
     for _, t := range tasks {
-        s.wg.Add(1)
         go func(t task) {
             defer s.wg.Done()
             if err := s.runTask(t); err != nil {
@@ -184,7 +192,6 @@ func (s *safeGoroutine) do(tasks []task) {
 
 func (s *safeGoroutine) do2(tasks []task, limit int) {
     taskCh := make(chan task)
-    s.wg.Add(1)
     go func() { // 发送任务
         defer s.wg.Done()
         defer close(taskCh)
@@ -199,7 +206,6 @@ func (s *safeGoroutine) do2(tasks []task, limit int) {
     }()
 
     for i := 0; i < limit; i++ {
-        s.wg.Add(1)
         go func() {
             defer s.wg.Done()
             for {

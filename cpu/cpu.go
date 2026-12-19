@@ -63,22 +63,31 @@ type Monitor struct {
     stopOnce sync.Once
 }
 
+func normalizeInterval(pollInterval time.Duration) time.Duration {
+    if pollInterval <= 0 {
+        return interval
+    }
+    return pollInterval
+}
+
 // NewMonitor 创建并启动一个独立 CPU 采样器；不使用时应调用 Close() 释放后台协程。
 // 首次采样在后台异步执行，不会阻塞 NewMonitor 或首次 ReadStat() 调用。
 func NewMonitor(pollInterval time.Duration) *Monitor {
-    if pollInterval <= 0 {
-        pollInterval = interval
-    }
-    return newMonitorWithCPU(defaultCPUCollector(pollInterval), pollInterval)
+    return newMonitor(nil, pollInterval)
 }
 
 func newMonitorWithCPU(stats CPU, pollInterval time.Duration) *Monitor {
-    if pollInterval <= 0 {
-        pollInterval = interval
+    return newMonitor(stats, pollInterval)
+}
+
+func newMonitor(stats CPU, pollInterval time.Duration) *Monitor {
+    d := normalizeInterval(pollInterval)
+    if stats == nil {
+        stats = defaultCPUCollector(d)
     }
     m := &Monitor{
         stats:    stats,
-        interval: pollInterval,
+        interval: d,
         stopCh:   make(chan struct{}),
         doneCh:   make(chan struct{}),
     }

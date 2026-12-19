@@ -1,6 +1,7 @@
 package sync_set
 
 import (
+    "errors"
     "sync"
     "testing"
 )
@@ -50,6 +51,33 @@ func TestSyncSetOperationsAndEdgeCases(t *testing.T) {
     var zero SyncSet[int]
     if !zero.Add(7) || !zero.Contains(7) {
         t.Fatal("zero-value SyncSet.Add failed")
+    }
+}
+
+func TestSyncSetIterAllowsMutationAndEarlyStop(t *testing.T) {
+    s := NewFromSlice([]int{1, 2, 3, 4})
+    // Removing elements inside Iter callback must not deadlock
+    if err := s.Iter(func(k int) error {
+        if k%2 == 0 {
+            s.Remove(k)
+        }
+        return nil
+    }); err != nil {
+        t.Fatalf("Iter remove failed: %v", err)
+    }
+    if !s.Same(NewFromSlice([]int{1, 3})) {
+        t.Fatalf("after Iter remove got %v, want {1 3}", s)
+    }
+
+    // Returning error stops iteration early
+    stopErr := errors.New("stop")
+    visited := 0
+    err := s.Iter(func(k int) error {
+        visited++
+        return stopErr
+    })
+    if !errors.Is(err, stopErr) || visited != 1 {
+        t.Fatalf("Iter early stop: err=%v visited=%d, want stopErr and 1", err, visited)
     }
 }
 

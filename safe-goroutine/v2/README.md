@@ -12,8 +12,8 @@
 - **结构化 Panic 恢复**：捕获任务中的 panic 并包装为 `*PanicError`（保留 `Value` 与完整 `debug.Stack()`），若 panic 值为 `error` 支持 `errors.Is` / `errors.As`。
 - **安全退出语义与可选快速返回**：
   - **默认（类似 `errgroup`）**：首个错误立刻取消 `ctx`，`Wait()` 等待所有已启动任务安全退出后再返回，保证返回后后台零残留任务。
-  - **可选 `WithDetachedFailFast()`**：针对极少数不响应 `ctx` 的第三方黑盒任务，全部任务成功时返回 `nil`；首个任务出错或父 `ctx` 取消/超时时 `Wait()` 立即返回对应错误（后台慢任务跑完自行退出不泄漏；调用方需确保后台任务不会访问 `Wait()` 返回后立即关闭的资源）。
-- **边界安全**：`New(nil)` 自动兜底 `context.Background()`；`Go(nil)` 安全忽略；`Wait()` 幂等可重复调用；不会因 0 任务或误用状态触发进程 panic。
+  - **可选 `WithDetachedFailFast()`**：针对极少数不响应 `ctx` 的第三方黑盒任务，全部任务成功时返回 `nil`；首个任务出错或父 `ctx` 取消/超时时 `Wait()` 立即返回对应错误。**前提与风险**：该模式依赖后台任务最终会自行退出才能释放其协程与等待辅助协程；若任务永久阻塞，这些协程将持续占用资源，且调用方需确保后台任务不会访问 `Wait()` 返回后立即关闭或释放的资源。
+- **边界安全与一次性约束**：每个 `Group` 仅限使用一次，请在调用 `Wait()` 之前提交全部任务（`Wait()` 后调用 `Go` 会静默跳过，若需确认是否提交成功请使用 `TryGo` 并检查返回值）。`New(nil)` 自动兜底 `context.Background()`；`Go(nil)` 安全忽略；`Wait()` 幂等可重复调用。
 
 ## 使用示例
 
@@ -26,7 +26,7 @@ import (
     safe_goroutine "github.com/Zzaniu/tool/safe-goroutine/v2"
 )
 
-// 1. 流式提交（默认最大并发度 10）
+// 1. 流式提交（每个 Group 仅使用一次，默认最大并发度 10；需确认是否提交成功请用 g.TryGo）
 g := safe_goroutine.New(ctx, safe_goroutine.WithLimit(5))
 for _, id := range ids {
     id := id

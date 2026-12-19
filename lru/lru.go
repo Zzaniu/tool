@@ -40,10 +40,9 @@ type (
 
     Lru interface {
         length() int
-        push(*Element) *list.Element
         Get(interface{}, NewLruElement) *Element
         moveToFront(*list.Element)
-        clean() interface{}
+        clean() *lruEntry
     }
 
     Element struct {
@@ -64,13 +63,20 @@ type (
     }
 )
 
-// Get 获取一个元素, 如果没有的话就用 NewLruElement 新建一个。
-// 如果已经超容量了, 就会触发清理, 将最近最少使用的元素移除。
-// Get 命中时会修改双向链表顺序，因此全程持有互斥锁以保证并发安全。
-func (r *lru) Get(i interface{}, fn NewLruElement) *Element {
+func (r *lru) getExisting(i interface{}) (*Element, bool) {
     r.mu.Lock()
     defer r.mu.Unlock()
+    if element, exists := r.m[i]; exists {
+        r.moveToFront(element)
+        return element.Value.(*lruEntry).ele, true
+    }
+    return nil, false
+}
 
+// Get 获取一个元素, 如果没有的话就用 NewLruElement 在锁外新建并重新加锁二次检查后写入。
+// 锁外执行 fn 可避免慢加载阻塞其他 key，也允许回调安全重入查询同一 LRU 的其他 key。
+// 如果已经超容量了, 就会触发清理, 将最近最少使用的元素移除。
+func (r *lru) Get(i interface{}, fn NewLruElement) *Element {
     if r.lruMaxLength <= 0 {
         if fn == nil {
             return nil
@@ -78,9 +84,8 @@ func (r *lru) Get(i interface{}, fn NewLruElement) *Element {
         return fn(i)
     }
 
-    if element, exists := r.m[i]; exists {
-        r.moveToFront(element)
-        return element.Value.(*lruEntry).ele
+    if ele, exists := r.getExisting(i); exists {
+        return ele
     }
 
     if fn == nil {
@@ -90,13 +95,18 @@ func (r *lru) Get(i interface{}, fn NewLruElement) *Element {
     if ele == nil {
         return nil
     }
+
+    r.mu.Lock()
+    defer r.mu.Unlock()
+    if element, exists := r.m[i]; exists {
+        r.moveToFront(element)
+        return element.Value.(*lruEntry).ele
+    }
     if r.list != nil {
         element := r.list.PushFront(&lruEntry{key: i, ele: ele})
         r.m[i] = element
         if evicted := r.clean(); evicted != nil {
-            if entry, ok := evicted.(*lruEntry); ok {
-                delete(r.m, entry.key)
-            }
+            delete(r.m, evicted.key)
         }
     }
     return ele
@@ -110,14 +120,6 @@ func (r *lru) length() int {
     return r.list.Len()
 }
 
-// push 存数据
-func (r *lru) push(ele *Element) *list.Element {
-    if r.list == nil {
-        return nil
-    }
-    return r.list.PushFront(ele)
-}
-
 // moveToFront 移动到链表头
 func (r *lru) moveToFront(e *list.Element) {
     if r.list == nil || e == nil {
@@ -127,11 +129,11 @@ func (r *lru) moveToFront(e *list.Element) {
 }
 
 // clean 执行清理, 删除链表尾的数据（调用方需已持有 r.mu）
-func (r *lru) clean() interface{} {
+func (r *lru) clean() *lruEntry {
     if r.list == nil || r.length() <= r.lruMaxLength {
         return nil
     }
-    return r.list.Remove(r.list.Back())
+    return r.list.Remove(r.list.Back()).(*lruEntry)
 }
 
 // NewLru 创建一个固定容量的并发安全 LRU 缓存。

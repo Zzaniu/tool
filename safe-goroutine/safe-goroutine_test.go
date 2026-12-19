@@ -6,6 +6,7 @@ import (
     "fmt"
     "runtime"
     "strings"
+    "sync/atomic"
     "testing"
     "time"
 )
@@ -177,4 +178,57 @@ func TestSafeGoroutineMisusePanicsPreserved(t *testing.T) {
         defer func() { _ = s.Wait() }()
         s.Add(func() error { return fmt.Errorf("late") })
     })
+}
+
+func TestSafeGoroutineConcurrentDoAndWaitBothPaths(t *testing.T) {
+    for _, tc := range []struct {
+        name      string
+        limit     int
+        taskCount int
+    }{
+        {name: "direct-do", limit: 10, taskCount: 5},
+        {name: "pool-do2", limit: 3, taskCount: 12},
+    } {
+        t.Run(tc.name, func(t *testing.T) {
+            for iter := range 30 {
+                s := NewSafeGoroutineWithTaskNum(context.Background(), tc.limit)
+                var ran atomic.Int32
+                for range tc.taskCount {
+                    s.Add(func() error {
+                        time.Sleep(time.Millisecond)
+                        ran.Add(1)
+                        return nil
+                    })
+                }
+                waitErrCh := make(chan error, 1)
+                go func() {
+                    for {
+                        // Retry until Do publishes isRan, simulating concurrent Wait racing with Do
+                        var waitErr error
+                        panicked := false
+                        func() {
+                            defer func() {
+                                if r := recover(); r != nil {
+                                    panicked = true
+                                }
+                            }()
+                            waitErr = s.Wait()
+                        }()
+                        if !panicked {
+                            waitErrCh <- waitErr
+                            return
+                        }
+                        runtime.Gosched()
+                    }
+                }()
+                s.Do()
+                if err := <-waitErrCh; err != nil {
+                    t.Fatalf("iter %d: Wait() = %v, want nil", iter, err)
+                }
+                if got := int(ran.Load()); got != tc.taskCount {
+                    t.Fatalf("iter %d: ran = %d, want %d (Wait returned early)", iter, got, tc.taskCount)
+                }
+            }
+        })
+    }
 }

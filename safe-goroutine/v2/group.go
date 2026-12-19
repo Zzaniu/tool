@@ -50,11 +50,9 @@ func WithLimit(n int) Option {
     }
 }
 
-// WithUnlimited 关闭并发度限制。
+// WithUnlimited 关闭并发度限制（等价于 WithLimit(0)）。
 func WithUnlimited() Option {
-    return func(c *config) {
-        c.limit = 0
-    }
+    return WithLimit(0)
 }
 
 // WithDetachedFailFast 开启快速返回模式：
@@ -134,50 +132,18 @@ func (g *Group) Context() context.Context {
 
 // Go 提交一个任务到任务组执行。
 // 若配置了并发限制，在无空位时阻塞等待，直到获得空位或组内 context 取消。
-// 所有任务应在调用 Wait() 之前提交；传入 nil 任务或组已进入 Wait() 时安全忽略。
+// 每个 Group 仅支持使用一次，所有任务应在调用 Wait() 之前提交；传入 nil 任务或组已进入 Wait() 时静默忽略。
+// 若需要明确获知任务是否提交成功，请使用 TryGo。
 func (g *Group) Go(fn Task) {
-    if fn == nil {
-        return
-    }
-    if g.isWaited() {
-        return
-    }
-    if err := g.ctx.Err(); err != nil {
-        g.markSkippedOnCancel(err)
-        return
-    }
-
-    if g.sem != nil {
-        select {
-        case <-g.ctx.Done():
-            g.markSkippedOnCancel(g.ctx.Err())
-            return
-        case g.sem <- struct{}{}:
-        }
-    }
-
-    g.mu.Lock()
-    if g.waited {
-        g.mu.Unlock()
-        g.releaseSem()
-        return
-    }
-    if err := g.ctx.Err(); err != nil {
-        g.submitted = true
-        g.mu.Unlock()
-        g.releaseSem()
-        g.fail(err)
-        return
-    }
-    g.submitted = true
-    g.wg.Add(1)
-    g.mu.Unlock()
-
-    g.spawn(fn)
+    g.submit(fn, true)
 }
 
 // TryGo 非阻塞尝试提交一个任务；若并发度已满、任务为 nil、组已取消或已进入 Wait()，返回 false。
 func (g *Group) TryGo(fn Task) bool {
+    return g.submit(fn, false)
+}
+
+func (g *Group) submit(fn Task, blocking bool) bool {
     if fn == nil {
         return false
     }
@@ -190,10 +156,19 @@ func (g *Group) TryGo(fn Task) bool {
     }
 
     if g.sem != nil {
-        select {
-        case g.sem <- struct{}{}:
-        default:
-            return false
+        if blocking {
+            select {
+            case <-g.ctx.Done():
+                g.markSkippedOnCancel(g.ctx.Err())
+                return false
+            case g.sem <- struct{}{}:
+            }
+        } else {
+            select {
+            case g.sem <- struct{}{}:
+            default:
+                return false
+            }
         }
     }
 

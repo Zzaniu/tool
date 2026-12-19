@@ -22,6 +22,7 @@ type delayedDeleter struct {
 
     mu          sync.RWMutex
     closed      bool
+    drained     bool
     abortErr    error
     queue       chan delayedDeleteTask
     baseCtx     context.Context
@@ -122,6 +123,9 @@ func (d *delayedDeleter) Close(ctx context.Context) error {
         close(d.queue)
         go func() {
             d.wg.Wait()
+            d.mu.Lock()
+            d.drained = true
+            d.mu.Unlock()
             d.baseCancel()
             close(d.workersDone)
         }()
@@ -137,6 +141,11 @@ func (d *delayedDeleter) Close(ctx context.Context) error {
     case <-ctx.Done():
         err := ctx.Err()
         d.mu.Lock()
+        if d.drained {
+            finalErr := d.abortErr
+            d.mu.Unlock()
+            return finalErr
+        }
         if d.abortErr == nil {
             d.abortErr = err
         }
