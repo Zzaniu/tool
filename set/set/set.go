@@ -12,13 +12,22 @@ type Set[T comparable] struct {
 
 // Contains 是否包含元素
 func (s *Set[T]) Contains(key T) bool {
+    if s == nil {
+        return false
+    }
     _, exists := s.M[key]
     return exists
 }
 
 // Add 添加元素
 func (s *Set[T]) Add(key T) bool {
-    if s.Contains(key) {
+    if s == nil {
+        return false
+    }
+    if s.M == nil {
+        s.M = make(map[T]struct{})
+    }
+    if _, exists := s.M[key]; exists {
         return false
     }
     s.M[key] = struct{}{}
@@ -26,17 +35,25 @@ func (s *Set[T]) Add(key T) bool {
 }
 
 func (s *Set[T]) add(key T) {
+    if s.M == nil {
+        s.M = make(map[T]struct{})
+    }
     s.M[key] = struct{}{}
 }
 
 // Remove 删除元素
 func (s *Set[T]) Remove(key T) {
-    // 如果key不存在，为空操作
+    if s == nil {
+        return
+    }
     delete(s.M, key)
 }
 
 // Len 长度
 func (s *Set[T]) Len() int {
+    if s == nil {
+        return 0
+    }
     return len(s.M)
 }
 
@@ -47,12 +64,18 @@ func (s *Set[T]) IsEmpty() bool {
 
 // Clear 清空
 func (s *Set[T]) Clear() {
+    if s == nil {
+        return
+    }
     s.M = make(map[T]struct{})
 }
 
 // Elements 所有元素
 func (s *Set[T]) Elements() []T {
-    ret := make([]T, 0, s.Len())
+    if s == nil {
+        return []T{}
+    }
+    ret := make([]T, 0, len(s.M))
     for key := range s.M {
         ret = append(ret, key)
     }
@@ -60,6 +83,9 @@ func (s *Set[T]) Elements() []T {
 }
 
 func (s *Set[T]) Iter(fn func(key T) error) error {
+    if s == nil || fn == nil {
+        return nil
+    }
     for key := range s.M {
         if err := fn(key); err != nil {
             return err
@@ -69,6 +95,9 @@ func (s *Set[T]) Iter(fn func(key T) error) error {
 }
 
 func (s *Set[T]) String() string {
+    if s == nil {
+        return "nil"
+    }
     var buf bytes.Buffer
     buf.WriteString("Set{")
     flag := true
@@ -84,18 +113,19 @@ func (s *Set[T]) String() string {
     return buf.String()
 }
 
-// Same 是否相同
+// Same 是否相同（两个空集视为相同）
 func (s *Set[T]) Same(other *Set[T]) bool {
-    if other == nil || other.M == nil {
+    if s == nil || other == nil {
         return false
     }
-
-    if s.Len() != other.Len() {
+    if s == other {
+        return true
+    }
+    if len(s.M) != len(other.M) {
         return false
     }
-    elements := other.Elements()
-    for index := range elements {
-        if !s.Contains(elements[index]) {
+    for k := range other.M {
+        if _, exists := s.M[k]; !exists {
             return false
         }
     }
@@ -104,14 +134,21 @@ func (s *Set[T]) Same(other *Set[T]) bool {
 
 // Intersect 交集
 func (s *Set[T]) Intersect(other *Set[T]) *Set[T] {
-    if other == nil || other.Len() == 0 {
+    if s == nil || other == nil || len(s.M) == 0 || len(other.M) == 0 {
         return NewSet[T]()
     }
     intersectSet := NewSet[T]()
-    elements := other.Elements()
-    for index := range elements {
-        if s.Contains(elements[index]) {
-            intersectSet.add(elements[index])
+    if len(s.M) > len(other.M) {
+        for k := range other.M {
+            if s.Contains(k) {
+                intersectSet.add(k)
+            }
+        }
+    } else {
+        for k := range s.M {
+            if other.Contains(k) {
+                intersectSet.add(k)
+            }
         }
     }
     return intersectSet
@@ -120,7 +157,10 @@ func (s *Set[T]) Intersect(other *Set[T]) *Set[T] {
 // Difference 差集
 func (s *Set[T]) Difference(other *Set[T]) *Set[T] {
     diffSet := NewSet[T]()
-    if other == nil || other.Len() == 0 {
+    if s == nil || s == other {
+        return diffSet
+    }
+    if other == nil || len(other.M) == 0 {
         for v := range s.M {
             diffSet.add(v)
         }
@@ -137,15 +177,15 @@ func (s *Set[T]) Difference(other *Set[T]) *Set[T] {
 // Union 并集
 func (s *Set[T]) Union(other *Set[T]) *Set[T] {
     union := NewSet[T]()
-    for v := range s.M {
-        union.add(v)
+    if s != nil {
+        for v := range s.M {
+            union.add(v)
+        }
     }
-    if other == nil {
-        return union
-    }
-    elements := other.Elements()
-    for index := range elements {
-        union.add(elements[index])
+    if other != nil && other != s {
+        for v := range other.M {
+            union.add(v)
+        }
     }
     return union
 }
@@ -164,5 +204,8 @@ func NewSet[T comparable]() *Set[T] {
 }
 
 func NewSetWithLength[T comparable](length int) *Set[T] {
+    if length < 0 {
+        length = 0
+    }
     return &Set[T]{M: make(map[T]struct{}, length)}
 }

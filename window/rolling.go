@@ -5,6 +5,11 @@ import (
     "time"
 )
 
+const (
+    defaultBucketSize     = 10
+    defaultBucketDuration = time.Millisecond * 100
+)
+
 // RollingPolicy 滑块
 type (
     RollingPolicy struct {
@@ -19,16 +24,11 @@ type (
 
 // Add 桶数据增 这里会触发滑动
 func (r *RollingPolicy) Add(val uint64) {
-    // 这里是写入数据，要加写锁
     r.mu.Lock()
     defer r.mu.Unlock()
-    rawMoveBucketCount := r.timespan()
+    rawMoveBucketCount := r.rawTimespan()
     if rawMoveBucketCount > 0 {
-        moveBucketCount := rawMoveBucketCount
-        if moveBucketCount > r.size {
-            moveBucketCount = r.size
-        }
-        // 大于0的话，说明有移动，那么需要清理
+        moveBucketCount := int(min(rawMoveBucketCount, int64(r.size)))
         r.window.ResetBuckets((r.offset+1)%r.size, moveBucketCount)
         r.offset = (r.offset + moveBucketCount) % r.size
         r.lastAppendTime = r.lastAppendTime.Add(r.bucketDuration * time.Duration(rawMoveBucketCount))
@@ -36,28 +36,43 @@ func (r *RollingPolicy) Add(val uint64) {
     r.window.Add(r.offset, val)
 }
 
-// timespan 过了几个bucket
-func (r *RollingPolicy) timespan() int {
-    // 这里是直接向下取整的
-    span := int(time.Since(r.lastAppendTime) / r.bucketDuration)
-    if span > -1 {
-        return span
+func (r *RollingPolicy) rawTimespan() int64 {
+    elapsed := time.Since(r.lastAppendTime)
+    if elapsed <= 0 {
+        return 0
     }
-    return r.size
+    return int64(elapsed / r.bucketDuration)
 }
 
-// Reduce 统计所有的采集完整的桶, 当前这个桶和跳过的桶不计算
+// timespan 过了几个 bucket（上限截断在 r.size）
+func (r *RollingPolicy) timespan() int {
+    span := r.rawTimespan()
+    if span > int64(r.size) {
+        return r.size
+    }
+    return int(span)
+}
+
+// Reduce 统计所有采集完整的桶, 当前这个桶和跳过的桶不计算（当仅配置 1 个桶且未过期时统计该唯一桶）
 func (r *RollingPolicy) Reduce(fn func(*Bucket)) {
-    // Reduce只是读取数据，加个只读锁就好了
+    if fn == nil {
+        return
+    }
     r.mu.RLock()
     defer r.mu.RUnlock()
     moveBucketCount := r.timespan()
+    if r.size == 1 {
+        if moveBucketCount == 0 {
+            r.window.Reduce(r.offset, 1, fn)
+        }
+        return
+    }
     var statCount int
     if moveBucketCount == 0 {
-        statCount = r.size - 1 // 没有移动的话，当前这个不要，因为当前这个还在采集中啊，还没采集满
-    } else {
+        statCount = r.size - 1 // 没有移动的话，当前这个不要，因为当前这个还在采集中，还没采集满
+    } else if moveBucketCount < r.size {
         // 跳过那些没有统计的, 和当前这一个
-        statCount = r.size - moveBucketCount // 如果 movBucketCount == r.size 说明已经有超过一个window周期的时间未有采集数据
+        statCount = r.size - moveBucketCount
     }
     if statCount > 0 {
         offset := (r.offset + moveBucketCount + 1) % r.size
@@ -65,7 +80,7 @@ func (r *RollingPolicy) Reduce(fn func(*Bucket)) {
     }
 }
 
-// Summary 返回有效bucket数量之和
+// Summary 返回有效 bucket 数量之和
 func (r *RollingPolicy) Summary() (accept uint64, count uint64) {
     r.Reduce(func(bucket *Bucket) {
         accept += bucket.Sum
@@ -88,18 +103,26 @@ func WithBucketDuration(bucketDuration time.Duration) Option {
 
 func NewRollingPolicy(opts ...Option) *RollingPolicy {
     opt := options{
-        BucketDuration: time.Millisecond * 100, // 一个bucket, 100ms
-        Bucket:         10,                     // 10个桶
+        BucketDuration: defaultBucketDuration,
+        Bucket:         defaultBucketSize,
     }
 
     for _, o := range opts {
-        o(&opt)
+        if o != nil {
+            o(&opt)
+        }
+    }
+    if opt.Bucket <= 0 {
+        opt.Bucket = defaultBucketSize
+    }
+    if opt.BucketDuration <= 0 {
+        opt.BucketDuration = defaultBucketDuration
     }
 
     return &RollingPolicy{
-        window: NewWindow(opt.Bucket),
-		size:           opt.Bucket,
-		bucketDuration: opt.BucketDuration,
-		lastAppendTime: time.Now(),
+        window:         NewWindow(opt.Bucket),
+        size:           opt.Bucket,
+        bucketDuration: opt.BucketDuration,
+        lastAppendTime: time.Now(),
     }
 }

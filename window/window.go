@@ -11,7 +11,7 @@ type window struct {
 
 // Add 对应桶数量加
 func (w *window) Add(offset int, val uint64) {
-    w.buckets[offset].Add(val)
+    w.buckets[offset%w.size].Add(val)
 }
 
 // ResetBucket 重置桶
@@ -34,12 +34,15 @@ func (w *window) Reduce(start, end int, fn func(*Bucket)) {
 }
 
 func NewWindow(size int) *window {
+    if size <= 0 {
+        size = 1
+    }
     buckets := make([]*Bucket, size)
     for index := range buckets {
         buckets[index] = &Bucket{}
     }
     return &window{
         buckets: buckets,
-		size:    size,
+        size:    size,
     }
 }

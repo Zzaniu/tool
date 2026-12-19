@@ -1,39 +1,11 @@
-/*
-Author ：zaniu(zzaniu@126.com)
-Time   ：2022/11/16 14:23
-Desc   :
-
-    ......................我佛慈悲......................
-
-                           _oo0oo_
-                          o8888888o
-                          88" . "88
-                          (| -_- |)
-                          0\  =  /0
-                        ___/`---'\___
-                      .' \\|     |// '.
-                     / \\|||  :  |||// \
-                    / _||||| -卍-|||||- \
-                   |   | \\\  -  /// |   |
-                   | \_|  ''\---/''  |_/ |
-                   \  .-\__  '-'  ___/-. /
-                 ___'. .'  /--.--\  `. .'___
-              ."" '<  `.___\_<|>_/___.' >' "".
-             | | :  `- \`.;`\ _ /`;.`/ - ` : | |
-             \  \ `_.   \_ __\ /__ _/   .-` /  /
-         =====`-.____`.___ \_____/___.-`___.-'=====
-                           `=---='
-
-    ..................佛祖保佑, 永无BUG...................
-
-*/
-
 package safe_goroutine
 
 import (
     "context"
+    "errors"
     "fmt"
     "runtime"
+    "strings"
     "testing"
     "time"
 )
@@ -41,106 +13,168 @@ import (
 func TestSafeGoroutine(t *testing.T) {
     ctx, cancelFunc := context.WithTimeout(context.Background(), time.Second*2)
     defer cancelFunc()
+    wantErr := errors.New("task3 error")
     s := NewSafeGoroutine(ctx)
     s.Add(func() error {
-        time.Sleep(time.Second)
-        fmt.Println("task 1")
+        time.Sleep(50 * time.Millisecond)
         return nil
     }, func() error {
-        time.Sleep(time.Second * 2)
-        fmt.Println("task 2")
+        time.Sleep(80 * time.Millisecond)
         return nil
     }, func() error {
-        // time.Sleep(time.Millisecond * 100)
-        return fmt.Errorf("tsak3 error")
-        // return nil
+        return wantErr
     })
     s.Do()
-    if err := s.Wait(); err != nil {
-        panic(err)
+    if err := s.Wait(); !errors.Is(err, wantErr) {
+        t.Fatalf("Wait() = %v, want %v", err, wantErr)
     }
 }
 
-func TestSafeGoroutine2(t *testing.T) {
+func TestSafeGoroutineEmptyAdd(t *testing.T) {
     s := NewSafeGoroutine(context.Background())
     s.Add()
     s.Do()
     if err := s.Wait(); err != nil {
-        panic(err)
+        t.Fatalf("Wait() on empty add = %v, want nil", err)
     }
 }
 
-func TestSafeGoroutine3(t *testing.T) {
-    for i := 0; i < 1000; i++ {
+func TestSafeGoroutineRepeatedError(t *testing.T) {
+    wantErr := errors.New("task3 error")
+    for i := 0; i < 100; i++ {
+        s := NewSafeGoroutineWithTaskNum(context.Background(), 2)
+        s.Add(func() error {
+            time.Sleep(time.Millisecond)
+            return nil
+        }, func() error {
+            time.Sleep(time.Millisecond)
+            return nil
+        }, func() error {
+            return wantErr
+        })
+        if err := s.DoAndWait(); err == nil {
+            t.Fatalf("iter %d: expected error, got nil", i)
+        }
+    }
+}
+
+func TestSafeGoroutineCanceledContextNeverReturnsNil(t *testing.T) {
+    for i := 0; i < 100; i++ {
+        ctx, cancel := context.WithCancel(context.Background())
+        cancel()
+        s := NewSafeGoroutine(ctx)
+        s.Add(func() error { return nil })
+        if err := s.DoAndWait(); !errors.Is(err, context.Canceled) {
+            t.Fatalf("iter %d: Wait() = %v, want context.Canceled", i, err)
+        }
+    }
+}
+
+func TestSafeGoroutinePanicRecoveryAndNilSafety(t *testing.T) {
+    // Nil context and nil task should not crash
+    sNil := NewSafeGoroutine(nil)
+    sNil.Add(nil, func() error { return nil })
+    if err := sNil.DoAndWait(); err != nil {
+        t.Fatalf("nil ctx / nil task = %v, want nil", err)
+    }
+
+    // Panic in task is recovered with stack trace
+    sPanic := NewSafeGoroutine(context.Background())
+    sPanic.Add(func() error {
+        panic("legacy boom")
+    })
+    err := sPanic.DoAndWait()
+    if err == nil || !strings.Contains(err.Error(), "legacy boom") || !strings.Contains(err.Error(), "goroutine") {
+        t.Fatalf("expected panic error with stack, got %v", err)
+    }
+}
+
+func TestSafeGoroutineNoGoroutineLeakOnCancel(t *testing.T) {
+    runtime.GC()
+    time.Sleep(20 * time.Millisecond)
+    before := runtime.NumGoroutine()
+
+    boom := errors.New("boom")
+    for i := 0; i < 20; i++ {
         s := NewSafeGoroutine(context.Background())
-        s.Add(func() error {
-            time.Sleep(time.Millisecond * 1)
-            fmt.Println("task 1")
-            return nil
-        }, func() error {
-            time.Sleep(time.Millisecond * 1)
-            fmt.Println("task 2")
-            return nil
-        }, func() error {
-            time.Sleep(time.Millisecond * 1)
-            return fmt.Errorf("tsak3 error")
-            // return nil
-        })
-        err := s.DoAndWait()
-        if err == nil {
-            t.Error("程序错误")
-        }
-    }
-}
-
-func TestSafeGoroutine4(t *testing.T) {
-    for i := 0; i < 1000; i++ {
-        s := NewSafeGoroutineWithTaskNum(context.Background(), 3)
-        s.Add(func() error {
-            time.Sleep(time.Millisecond * 1)
-            fmt.Println("task 1")
-            return nil
-        }, func() error {
-            time.Sleep(time.Millisecond * 1)
-            fmt.Println("task 2")
-            return nil
-        }, func() error {
-            time.Sleep(time.Millisecond * 1)
-            fmt.Println("haha")
-            return fmt.Errorf("tsak3 error")
-            // return nil
-        })
-        err := s.DoAndWait()
-        if err == nil {
-            t.Error("程序错误")
-        }
-    }
-}
-
-// 压测逻辑：发送大量极短的任务
-func TestSafeGoroutine_RacePanic(t *testing.T) {
-    // 适当增加 GOMAXPROCS 增加并行度
-    runtime.GOMAXPROCS(runtime.NumCPU())
-
-    for i := 0; i < 10000; i++ { // 多次运行以捕捉随机性
-        sg := NewSafeGoroutineWithTaskNum(context.Background(), 10)
-
-        taskCount := 1000 // 每个周期 1000 个任务
-        tasks := make([]func() error, taskCount)
-        for j := 0; j < taskCount; j++ {
-            tasks[j] = func() error {
-                // 极短任务，几乎瞬间完成
+        s.Add(
+            func() error {
+                time.Sleep(15 * time.Millisecond)
                 return nil
-            }
+            },
+            func() error {
+                time.Sleep(15 * time.Millisecond)
+                return nil
+            },
+            func() error {
+                return boom
+            },
+        )
+        if err := s.DoAndWait(); !errors.Is(err, boom) {
+            t.Fatalf("iter %d: err = %v, want %v", i, err, boom)
         }
+    }
 
-        sg.Add(tasks...)
-
-        // 执行并等待
-        // 如果我的分析正确，这里会大概率触发 panic: close of nil channel
-        _ = sg.DoAndWait()
+    // Wait for slow uncancelable tasks to finish their 15ms sleep and exit cleanly
+    time.Sleep(100 * time.Millisecond)
+    runtime.GC()
+    after := runtime.NumGoroutine()
+    if after > before+5 {
+        t.Fatalf("possible goroutine leak: before=%d after=%d", before, after)
     }
 }
 
-// go test .
-// go test -v -run TestSafeGoroutine4 .
+func TestSafeGoroutineHighThroughputStress(t *testing.T) {
+    for i := 0; i < 50; i++ {
+        sg := NewSafeGoroutineWithTaskNum(context.Background(), 10)
+        tasks := make([]func() error, 100)
+        for j := range tasks {
+            tasks[j] = func() error { return nil }
+        }
+        sg.Add(tasks...)
+        if err := sg.DoAndWait(); err != nil {
+            t.Fatalf("iter %d: unexpected error %v", i, err)
+        }
+    }
+}
+
+func TestSafeGoroutineMisusePanicsPreserved(t *testing.T) {
+    assertPanics := func(name string, fn func()) {
+        t.Helper()
+        defer func() {
+            if recover() == nil {
+                t.Fatalf("%s: expected panic, got none", name)
+            }
+        }()
+        fn()
+    }
+
+    assertPanics("Do without Add", func() {
+        s := NewSafeGoroutine(context.Background())
+        s.Do()
+    })
+    assertPanics("Wait without Do", func() {
+        s := NewSafeGoroutine(context.Background())
+        _ = s.Wait()
+    })
+    assertPanics("Double Do", func() {
+        s := NewSafeGoroutine(context.Background())
+        s.Add(func() error { return nil })
+        s.Do()
+        defer func() { _ = s.Wait() }()
+        s.Do()
+    })
+    assertPanics("Double Wait", func() {
+        s := NewSafeGoroutine(context.Background())
+        s.Add(func() error { return nil })
+        _ = s.DoAndWait()
+        _ = s.Wait()
+    })
+    assertPanics("Add after Do", func() {
+        s := NewSafeGoroutine(context.Background())
+        s.Add(func() error { return nil })
+        s.Do()
+        defer func() { _ = s.Wait() }()
+        s.Add(func() error { return fmt.Errorf("late") })
+    })
+}

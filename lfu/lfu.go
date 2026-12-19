@@ -46,7 +46,7 @@ type (
     lfu struct {
         sync.Mutex
 
-        cap      int                // 容量
+        cap      int                // 容量（<= 0 表示不限制）
         kv       map[string]*kvItem // 存的 kvItem
         freqList *list.List         // 双链表, 存 freqNode, 就是频率还有为该频率的数据, 这些数据用 map(set) 存起来
     }
@@ -59,18 +59,19 @@ type (
 
     freqNode struct {
         freq  int // 访问的次数
-        items map[*kvItem]interface{}
+        items map[*kvItem]struct{}
     }
 )
 
-var (
-    placeholder = struct{}{}
-)
+var placeholder = struct{}{}
 
 func NewLfu(cap int) Lfu {
+    if cap < 0 {
+        cap = 0
+    }
     return &lfu{
         cap:      cap,
-        kv:       make(map[string]*kvItem),
+        kv:       make(map[string]*kvItem, cap),
         freqList: list.New(),
     }
 }
@@ -79,30 +80,30 @@ func NewLfu(cap int) Lfu {
 // v will be updated and the frequency count be incremented. If the cache has never
 // seen k before and full, the least frequently used k,v will be evicted.
 func (l *lfu) Set(k string, v interface{}) {
-    // 容量满了, 需要淘汰
-    if l.cap > 0 && len(l.kv) >= l.cap {
-        l.Evict(1)
-    }
-
     l.Lock()
     defer l.Unlock()
 
-    // set 也算是一次访问, 所以如果该 key 之前就存在的话, 需要同时去更新频率
+    // set 也算是一次访问, 所以如果该 key 之前就存在的话, 直接更新值与频率，不能误淘汰其他 key
     if item, ok := l.kv[k]; ok {
         item.v = v
         l.increment(item)
         return
     }
 
+    // 仅在插入新 key 且容量已满时，在持锁状态下原子淘汰，避免无锁读竞态与突破容量上限
+    if l.cap > 0 && len(l.kv) >= l.cap {
+        l.evictLocked(1)
+    }
+
     var item *kvItem
 
     // 先把头节点取出来, 看下头节点是否为 nil 或者频率是不是为 1, 如果不是则创建频率为1的新 node 从最前面插入,
-    // 否则直接放到头节点的 items 中即可, 当然了, 肯定是需要放入 c.kv 中的啦
+    // 否则直接放到头节点的 items 中即可
     front := l.freqList.Front()
     if front == nil || front.Value.(*freqNode).freq != 1 {
         node := &freqNode{
             freq:  1,
-            items: map[*kvItem]interface{}{},
+            items: map[*kvItem]struct{}{},
         }
 
         element := l.freqList.PushFront(node)
@@ -124,7 +125,6 @@ func (l *lfu) Set(k string, v interface{}) {
         front.Value.(*freqNode).items[item] = placeholder
     }
     l.kv[k] = item
-    return
 }
 
 // Get returns the v related to k. The ok indicates whether it is found in cache.
@@ -144,19 +144,21 @@ func (l *lfu) Get(k string) (vv interface{}, ok bool) {
 }
 
 // Evict evicts given number of items out of cache.
-// 清理缓存, 把最近最少使用清掉
+// 清理缓存, 把最不常使用的清掉
 func (l *lfu) Evict(n int) {
     l.Lock()
     defer l.Unlock()
+    l.evictLocked(n)
+}
 
+func (l *lfu) evictLocked(n int) {
     if n <= 0 {
         return
     }
 
     i := 0
-
     for {
-        // 如果已删除足够数量的数据, 或者 c.freqList 为 0 了(没数据了都), 那么直接退出
+        // 如果已删除足够数量的数据, 或者 freqList 为空, 那么直接退出
         if i == n || l.freqList.Len() == 0 {
             break
         }
@@ -164,22 +166,21 @@ func (l *lfu) Evict(n int) {
         front := l.freqList.Front() // 获取到头节点, LFU 肯定是从低频率的开始清理
         frontNode := front.Value.(*freqNode)
 
-        // 从头节点的 items 中随机删, 同时删除 c.kv 中的
+        // 从头节点的 items 中删, 同时删除 l.kv 中的
         for item := range frontNode.items {
             delete(l.kv, item.k)
             delete(frontNode.items, item)
-            i += 1
+            i++
             if i == n {
                 break
             }
         }
 
-        // 如果 node 中的 items 长度未 0, 从 c.freqList 中删除该 node
+        // 如果 node 中的 items 长度为 0, 从 freqList 中删除该 node
         if len(frontNode.items) == 0 {
             l.freqList.Remove(front)
         }
     }
-    return
 }
 
 // Size returns the number of items in cache
@@ -202,11 +203,10 @@ func (l *lfu) increment(item *kvItem) {
 
     // 如果下一个 node 是 nil 或者下一个 node 的频率不是当前频率+1的话, 需要新建一个 node 并插入,
     // 否则只需要把当前 item 从当前 items 删除并插入下一个 node 中的 items, 最后变更 item.parent 为新的即可
-    // note: 双向链表中 node 的 value 我们这里一定是存的 *freqNode, 所以只要 next 不是 nil 就一定有值, nextNode 也一定不是 nil
     if next == nil || (currNode.freq+1 != nextNode.freq) {
         node := &freqNode{
             freq: currNode.freq + 1,
-            items: map[*kvItem]interface{}{
+            items: map[*kvItem]struct{}{
                 item: placeholder,
             },
         }
@@ -223,6 +223,4 @@ func (l *lfu) increment(item *kvItem) {
     if len(currNode.items) == 0 {
         l.freqList.Remove(curr)
     }
-
-    return
 }

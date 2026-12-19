@@ -13,6 +13,6 @@ func (b *Bucket) Add(val uint64) {
 
 // Reset 重置桶
 func (b *Bucket) Reset() {
-    b.Sum = 0.0
+    b.Sum = 0
     b.Count = 0
 }

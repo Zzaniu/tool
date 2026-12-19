@@ -1334,3 +1334,72 @@ func TestDelayedDoubleDeleteConcurrentDelAndClose(t *testing.T) {
     }
     wg.Wait()
 }
+
+func TestDelayedDeleteOnErrorReceivesUncanceledCtxAndConcurrentCloseAbort(t *testing.T) {
+    ctx := context.Background()
+
+    // 1. Delayed delete error callback receives non-canceled context
+    store, client := newFakeRedis(t)
+    var cbCtxErr atomic.Value
+    cbCalled := make(chan struct{}, 1)
+    var delCount atomic.Int32
+    store.beforeCmd = func(_ context.Context, cmd redis.Cmder) error {
+        if strings.ToLower(cmd.Name()) == "del" && delCount.Add(1) == 2 {
+            return errors.New("delayed del failed")
+        }
+        return nil
+    }
+    c1 := NewRedisCache(client,
+        WithDelayedDoubleDelete(15*time.Millisecond),
+        WithOnError(func(cbCtx context.Context, err error) {
+            if cbCtx.Err() != nil {
+                cbCtxErr.Store(cbCtx.Err())
+            } else {
+                cbCtxErr.Store(errors.New("ok-uncanceled"))
+            }
+            select {
+            case cbCalled <- struct{}{}:
+            default:
+            }
+        }),
+    )
+    if _, err := c1.Del(ctx, "k-err-ctx"); err != nil {
+        t.Fatalf("Del failed: %v", err)
+    }
+    select {
+    case <-cbCalled:
+    case <-time.After(time.Second):
+        t.Fatal("OnError was not called on delayed delete failure")
+    }
+    if v := cbCtxErr.Load(); v == nil || v.(error).Error() != "ok-uncanceled" {
+        t.Fatalf("OnError received canceled ctx: %v", v)
+    }
+    _ = c1.Close(ctx)
+
+    // 2. Concurrent short-timeout Close aborting drain must not make long-timeout Close return nil
+    _, client2 := newFakeRedis(t)
+    c2 := NewRedisCache(client2,
+        WithDelayedDoubleDelete(200*time.Millisecond),
+        WithOnError(nil),
+    )
+    if _, err := c2.Del(ctx, "k-slow-drain"); err != nil {
+        t.Fatalf("Del failed: %v", err)
+    }
+
+    longErrCh := make(chan error, 1)
+    go func() {
+        longCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+        defer cancel()
+        longErrCh <- c2.Close(longCtx)
+    }()
+
+    time.Sleep(15 * time.Millisecond)
+    shortCtx, shortCancel := context.WithTimeout(ctx, 10*time.Millisecond)
+    defer shortCancel()
+    if err := c2.Close(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+        t.Fatalf("short Close = %v, want DeadlineExceeded", err)
+    }
+    if err := <-longErrCh; !errors.Is(err, context.DeadlineExceeded) {
+        t.Fatalf("long Close after short abort = %v, want DeadlineExceeded (must not return nil)", err)
+    }
+}

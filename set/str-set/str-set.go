@@ -16,13 +16,22 @@ type strSet map[string]struct{}
 
 // Contains 是否包含元素
 func (s *strSet) Contains(key string) bool {
+    if s == nil {
+        return false
+    }
     _, exists := (*s)[key]
     return exists
 }
 
 // Add 添加元素
 func (s *strSet) Add(key string) bool {
-    if s.Contains(key) {
+    if s == nil {
+        return false
+    }
+    if *s == nil {
+        *s = make(map[string]struct{})
+    }
+    if _, exists := (*s)[key]; exists {
         return false
     }
     (*s)[key] = struct{}{}
@@ -30,33 +39,47 @@ func (s *strSet) Add(key string) bool {
 }
 
 func (s *strSet) add(key string) {
+    if *s == nil {
+        *s = make(map[string]struct{})
+    }
     (*s)[key] = struct{}{}
 }
 
 // Remove 删除元素
 func (s *strSet) Remove(key string) {
-    // 如果key不存在，为空操作
+    if s == nil {
+        return
+    }
     delete(*s, key)
 }
 
 // Len 长度
 func (s *strSet) Len() int {
+    if s == nil {
+        return 0
+    }
     return len(*s)
 }
 
 // IsEmpty 是否为空
 func (s *strSet) IsEmpty() bool {
-    return len(*s) == 0
+    return s.Len() == 0
 }
 
 // Clear 清空
 func (s *strSet) Clear() {
+    if s == nil {
+        return
+    }
     *s = make(map[string]struct{})
 }
 
 // Elements 所有元素
 func (s *strSet) Elements() []string {
-    ret := make([]string, 0, s.Len())
+    if s == nil {
+        return []string{}
+    }
+    ret := make([]string, 0, len(*s))
     for key := range *s {
         ret = append(ret, key)
     }
@@ -64,6 +87,9 @@ func (s *strSet) Elements() []string {
 }
 
 func (s *strSet) String() string {
+    if s == nil {
+        return "nil"
+    }
     var buf bytes.Buffer
     buf.WriteString("StrSet{")
     flag := true
@@ -81,10 +107,9 @@ func (s *strSet) String() string {
 
 // Same 是否相同
 func (s *strSet) Same(other set.Set) bool {
-    if other == nil {
+    if s == nil || other == nil {
         return false
     }
-
     if s.Len() != other.Len() {
         return false
     }
@@ -100,8 +125,13 @@ func (s *strSet) Same(other set.Set) bool {
 // Union 并集
 func (s *strSet) Union(other set.Set) set.Set {
     union := NewStrSet()
-    for v := range *s {
-        union.add(v)
+    if s != nil {
+        for v := range *s {
+            union.add(v)
+        }
+    }
+    if other == nil {
+        return union
     }
     elements := other.Elements()
     for index := range elements {
@@ -113,6 +143,9 @@ func (s *strSet) Union(other set.Set) set.Set {
 // Difference 差集
 func (s *strSet) Difference(other set.Set) set.Set {
     diffSet := NewStrSet()
+    if s == nil {
+        return diffSet
+    }
     if other == nil || other.Len() == 0 {
         for v := range *s {
             diffSet.add(v)
@@ -129,7 +162,7 @@ func (s *strSet) Difference(other set.Set) set.Set {
 
 // Intersect 交集
 func (s *strSet) Intersect(other set.Set) set.Set {
-    if other == nil || other.Len() == 0 {
+    if s == nil || other == nil || s.Len() == 0 || other.Len() == 0 {
         return NewStrSet()
     }
     intersectSet := NewStrSet()
@@ -145,9 +178,9 @@ func (s *strSet) Intersect(other set.Set) set.Set {
 // NewFromStrSlice 从切片生成
 // Deprecated: 将丢弃, 请使用 set.NewFromSlice
 func NewFromStrSlice(strSlice []string) *strSet {
-    ret := make(strSet)
+    ret := make(strSet, len(strSlice))
     for index := range strSlice {
-        ret.add(strSlice[index])
+        ret[strSlice[index]] = struct{}{}
     }
     return &ret
 }

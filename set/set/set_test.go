@@ -1,54 +1,59 @@
-/*
-Author ：zaniu(zzaniu@126.com)
-Time   ：2022/11/16 14:23
-Desc   :
-
-    ......................我佛慈悲......................
-
-                           _oo0oo_
-                          o8888888o
-                          88" . "88
-                          (| -_- |)
-                          0\  =  /0
-                        ___/`---'\___
-                      .' \\|     |// '.
-                     / \\|||  :  |||// \
-                    / _||||| -卍-|||||- \
-                   |   | \\\  -  /// |   |
-                   | \_|  ''\---/''  |_/ |
-                   \  .-\__  '-'  ___/-. /
-                 ___'. .'  /--.--\  `. .'___
-              ."" '<  `.___\_<|>_/___.' >' "".
-             | | :  `- \`.;`\ _ /`;.`/ - ` : | |
-             \  \ `_.   \_ __\ /__ _/   .-` /  /
-         =====`-.____`.___ \_____/___.-`___.-'=====
-                           `=---='
-
-    ..................佛祖保佑, 永无BUG...................
-
-*/
-
 package set
 
 import (
-    "fmt"
     "testing"
 )
 
-func TestSet(t *testing.T) {
-    x1 := []string{"1", "2", "4"}
-    x2 := []string{"1", "2", "5"}
-    s1 := NewFromSlice[string](x1)
-    s2 := NewFromSlice[string](x2)
+func TestSetOperationsAndEdgeCases(t *testing.T) {
+    s1 := NewFromSlice([]string{"1", "2", "4"})
+    s2 := NewFromSlice([]string{"1", "2", "5"})
 
-    fmt.Println("s1.Same(s2) = ", s1.Same(s2))
-    fmt.Println("s1.Difference(s2).String() = ", s1.Difference(s2).String())
-    fmt.Println("s1.Intersect(s2).String() = ", s1.Intersect(s2).String())
-    fmt.Println("s1.Union(s2).String() = ", s1.Union(s2).String())
-    fmt.Println("s2.Difference(s1).String() = ", s2.Difference(s1).String())
-    fmt.Println("s2.Intersect(s1).String() = ", s2.Intersect(s1).String())
-    fmt.Println("s2.Union(s1).String() = ", s2.Union(s1).String())
+    if s1.Same(s2) {
+        t.Fatal("s1 and s2 should not be same")
+    }
+    if !s1.Same(s1) {
+        t.Fatal("s1.Same(s1) should be true")
+    }
+    if !NewSet[string]().Same(NewSet[string]()) {
+        t.Fatal("empty sets should be same")
+    }
+    if s1.Same(nil) {
+        t.Fatal("Same(nil) should be false")
+    }
+
+    if !s1.Difference(s2).Same(NewFromSlice([]string{"4"})) {
+        t.Fatalf("unexpected diff s1-s2: %v", s1.Difference(s2))
+    }
+    if !s1.Intersect(s2).Same(NewFromSlice([]string{"1", "2"})) {
+        t.Fatalf("unexpected intersect: %v", s1.Intersect(s2))
+    }
+    if !s1.Union(s2).Same(NewFromSlice([]string{"1", "2", "4", "5"})) {
+        t.Fatalf("unexpected union: %v", s1.Union(s2))
+    }
+    if !s1.Union(nil).Same(s1) {
+        t.Fatalf("Union(nil) = %v, want %v", s1.Union(nil), s1)
+    }
+
+    // Zero-value Set must not panic on Add
+    var zero Set[int]
+    if !zero.Add(42) || !zero.Contains(42) || zero.Len() != 1 {
+        t.Fatalf("zero-value Set failed: %+v", zero)
+    }
+    if !(&Set[int]{}).Same(&Set[int]{}) {
+        t.Fatal("two zero-value empty sets should be same")
+    }
+
+    // TSet zero-value & operations
+    var tZero TSet[string]
+    if !tZero.Add("a") || !tZero.Contains("a") {
+        t.Fatalf("zero-value TSet failed")
+    }
+    ts1 := TNewFromSlice([]string{"1", "2"})
+    ts2 := TNewFromSlice([]string{"2", "3"})
+    if !ts1.Intersect(ts2).Same(TNewFromSlice([]string{"2"})) {
+        t.Fatalf("TSet Intersect = %v", ts1.Intersect(ts2))
+    }
+    if !TNewSet[string]().Same(TNewSet[string]()) {
+        t.Fatal("empty TSets should be same")
+    }
 }
-
-// go test .
-// go test -v -run TestSet .

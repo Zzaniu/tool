@@ -29,8 +29,9 @@
   - `MGet` 返回 `map[string]cache.Item`，明确区分 `Hit()` / `Miss()` / `NotFound()`；自动去重、自动按 `batchSize` 分批，底层采用 Pipeline 兼容单机与 Redis Cluster。作为只读操作，任一 key/批次失败时返回 `(nil, err)`，防止调用方误用残缺结果。
   - `MDel` 自动去重与分批删除，返回实际删除数量；由于删除具有不可逆副作用，中途出错时返回已删除数量及错误。
 - **可选异步延迟双删与 `Close(ctx)` 生命周期**：
-  - 延迟双删默认关闭（不启动任何后台协程）。通过 `WithDelayedDoubleDelete(delay)` 开启后，在 `Del`/`MDel` 成功时向有界队列投递二次删除任务；队列满时非阻塞丢弃并通过 `onError` 上报 `cache.ErrDelayedQueueFull`。
-  - `Close(ctx)` 关闭当前缓存实例并排空后台延迟双删队列（不会关闭外部传入的 `redis.Cmdable`）；关闭后再次调用 `Get`/`Set`/`MGet`/`Del`/`MDel` 均直接返回 `cache.ErrClosed`，重复调用 `Close` 幂等安全。
+  - 延迟双删默认关闭（不启动任何后台协程）。**注意**：若业务写路径为“更新 DB → `Del`”且未开启延迟双删，在并发慢回源场景下，`Get` 的 `SetNX` 仍可能将旧值写回并驻留至 TTL 到期；此类写路径建议开启 `WithDelayedDoubleDelete(delay)`（`delay` 应大于常规 DB 回源耗时）或配置较短默认 TTL。
+  - 开启延迟双删后，只要首次 `Del`/`MDel` 命令执行成功即向有界队列投递二次删除任务（即使本次 `deleted == 0` 也会入队，用于清理“原本无缓存、在途慢回源即将写入旧值”的竞态窗口）；队列满时非阻塞丢弃并通过 `onError` 上报 `cache.ErrDelayedQueueFull`。
+  - `Close(ctx)` 关闭当前缓存实例并等待后台延迟双删队列排空（不会关闭外部传入的 `redis.Cmdable`）；若在排空完成前触发 `ctx` 超时/取消，会立即中止并丢弃队列中剩余的未执行延迟删除任务并返回 `ctx.Err()`（请为 `Close` 预留大于 `delay` 的超时时间，避免并发使用短超时 `Close` 中止正常排空）。关闭后再次调用 `Get`/`Set`/`MGet`/`Del`/`MDel` 均直接返回 `cache.ErrClosed`。
 
 ## 使用示例
 

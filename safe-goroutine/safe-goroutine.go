@@ -28,28 +28,37 @@ Desc   :
 
 */
 
+// Package safe_goroutine 提供旧版并发任务执行器。
+//
+// Deprecated: 请迁移至 github.com/Zzaniu/tool/safe-goroutine/v2。
 package safe_goroutine
 
 import (
     "context"
     "fmt"
+    "runtime/debug"
     "sync"
 )
 
 type (
+    // SafeGoroutine 是旧版并发任务执行器接口。
+    //
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/safe-goroutine/v2。
     SafeGoroutine interface {
         Add(...func() error) // 添加任务
         Do()                 // 异步执行任务
-        Wait() error         // 等待所有任务执行的结果, 如果发生错误, 返回第一个错误后直接结束, 不会再等待所有任务完成
+        Wait() error         // 等待任务执行结果, 发生错误时取消未完成任务并返回首个错误
         DoAndWait() error
     }
     safeGoroutine struct {
-        sync.WaitGroup
+        mu           sync.Mutex
+        wg           sync.WaitGroup
         task         []task
         ctx          context.Context
         cancelFunc   context.CancelFunc
         goroutineNum int
-        ch           chan error
+        errOnce      sync.Once
+        err          error
         flg          int8
     }
     task struct {
@@ -64,8 +73,8 @@ const (
 )
 
 const (
-    isAdd = 1
-    isRan = 1 << iota
+    isAdd = 1 << iota
+    isRan
     isDone
 )
 
@@ -77,137 +86,161 @@ var (
 
 func (t *task) Done(ctx context.Context) <-chan error {
     go func() {
+        var err error
         defer func() {
             if e := recover(); e != nil {
-                t.ch <- fmt.Errorf("%v", e)
+                err = fmt.Errorf("panic: %v\n%s", e, debug.Stack())
             }
+            t.ch <- err
             close(t.ch)
         }()
-        select {
-        case <-ctx.Done():
-        default:
-            t.ch <- t.fn() // 把结果写入 t.ch
+        if ctx.Err() != nil {
+            err = ctx.Err()
+            return
         }
+        if t.fn == nil {
+            return
+        }
+        err = t.fn()
     }()
     return t.ch
 }
 
+func (s *safeGoroutine) recordErr(err error) {
+    if err == nil {
+        return
+    }
+    s.errOnce.Do(func() {
+        s.err = err
+        s.cancelFunc()
+    })
+}
+
 func (s *safeGoroutine) Add(fn ...func() error) {
+    s.mu.Lock()
+    defer s.mu.Unlock()
     if s.flg&isRan == isRan {
         panic(onceErr)
     }
-    s.flg = s.flg | isAdd
+    s.flg |= isAdd
     if s.task == nil {
         s.task = make([]task, 0, len(fn))
     }
     for _, v := range fn {
-        s.task = append(s.task, task{fn: v, ch: make(chan error)})
+        s.task = append(s.task, task{fn: v, ch: make(chan error, 1)})
     }
 }
 
 // Do 执行任务
 func (s *safeGoroutine) Do() {
+    s.mu.Lock()
     if s.flg&isAdd != isAdd {
+        s.mu.Unlock()
         panic(noTaskErr)
     }
     if s.flg&isRan == isRan {
+        s.mu.Unlock()
         panic(onceErr)
     }
-    s.flg = s.flg | isRan
-    s.ch = make(chan error, len(s.task))
-    if len(s.task) <= s.goroutineNum {
-        s.do()
+    s.flg |= isRan
+    tasks := s.task
+    limit := s.goroutineNum
+    s.mu.Unlock()
+
+    if len(tasks) == 0 {
+        return
+    }
+    if len(tasks) <= limit {
+        s.do(tasks)
     } else {
-        s.do2()
+        s.do2(tasks, limit)
     }
 }
 
-func (s *safeGoroutine) do() {
-    for _, t := range s.task {
-        s.WaitGroup.Add(1)
+func (s *safeGoroutine) runTask(t task) error {
+    if err := s.ctx.Err(); err != nil {
+        return err
+    }
+    doneCh := t.Done(s.ctx)
+    select {
+    case <-s.ctx.Done():
+        return s.ctx.Err()
+    case err := <-doneCh:
+        return err
+    }
+}
+
+func (s *safeGoroutine) do(tasks []task) {
+    for _, t := range tasks {
+        s.wg.Add(1)
         go func(t task) {
-            defer s.WaitGroup.Done()
-            var err error
-            select {
-            case <-s.ctx.Done():
-                err = s.ctx.Err()
-            case err = <-t.Done(s.ctx):
-            }
-            if err != nil {
-                s.ch <- err // 1 这里跟下面的接收 2, 没有任何 happens before 关系
+            defer s.wg.Done()
+            if err := s.runTask(t); err != nil {
+                s.recordErr(err)
             }
         }(t)
     }
 }
 
-func (s *safeGoroutine) do2() {
+func (s *safeGoroutine) do2(tasks []task, limit int) {
     taskCh := make(chan task)
+    s.wg.Add(1)
     go func() { // 发送任务
-        for _, v := range s.task {
+        defer s.wg.Done()
+        defer close(taskCh)
+        for _, v := range tasks {
             select {
             case <-s.ctx.Done():
+                s.recordErr(s.ctx.Err())
                 return
             case taskCh <- v:
             }
         }
-        close(taskCh) // 任务发送完毕, 关闭 chan
     }()
 
-    for i := 0; i < s.goroutineNum; i++ {
-        s.WaitGroup.Add(1)
+    for i := 0; i < limit; i++ {
+        s.wg.Add(1)
         go func() {
-            defer s.WaitGroup.Done()
+            defer s.wg.Done()
             for {
-                var (
-                    err error
-                    t   task
-                    ok  bool
-                )
-                select { // 分发任务的时候就有可能被取消掉了
-                case <-s.ctx.Done(): // 取消了
-                    err = s.ctx.Err()
-                case t, ok = <-taskCh:
-                }
-                if err != nil { // 取消了
-                    s.ch <- err // 1 这里跟下面的接收 2, 没有任何 happens before 关系
-                    return
-                }
-                if !ok { // 结束了
+                if err := s.ctx.Err(); err != nil {
+                    s.recordErr(err)
                     return
                 }
                 select {
-                case <-s.ctx.Done(): // 取消了
-                    err = s.ctx.Err()
-                // t.Done 是使用指针接收的
-                case err = <-t.Done(s.ctx):
-                }
-                if err != nil { // 取消了或者任务有报错
-                    s.ch <- err // 1 这里跟下面的接收 2, 没有任何 happens before 关系
+                case <-s.ctx.Done():
+                    s.recordErr(s.ctx.Err())
                     return
+                case t, ok := <-taskCh:
+                    if !ok {
+                        return
+                    }
+                    if err := s.runTask(t); err != nil {
+                        s.recordErr(err)
+                        return
+                    }
                 }
             }
         }()
     }
 }
 
-func (s *safeGoroutine) Wait() (err error) {
+func (s *safeGoroutine) Wait() error {
+    s.mu.Lock()
     if s.flg&isRan != isRan {
+        s.mu.Unlock()
         panic(noRunErr)
     }
     if s.flg&isDone == isDone {
+        s.mu.Unlock()
         panic(onceErr)
     }
-    s.flg = s.flg | isDone
-    waitCh := make(chan struct{})
-    go func() {
-        err = <-s.ch // 2 这里跟上面的发送 1, 没有任何 happens before 关系
-        s.cancelFunc()
-        waitCh <- struct{}{}
-    }()
-    s.WaitGroup.Wait()
-    close(s.ch)
-    <-waitCh
-    return
+    s.flg |= isDone
+    s.mu.Unlock()
+
+    s.wg.Wait()
+    s.cancelFunc()
+    return s.err
 }
 
 func (s *safeGoroutine) DoAndWait() error {
@@ -215,13 +248,20 @@ func (s *safeGoroutine) DoAndWait() error {
     return s.Wait()
 }
 
-// NewSafeGoroutine new 一个最大 10 个 task 并发执行的 SafeGoroutine
+// NewSafeGoroutine new 一个最大 10 个 task 并发执行的 SafeGoroutine。
+//
+// Deprecated: 请迁移至 github.com/Zzaniu/tool/safe-goroutine/v2。
 func NewSafeGoroutine(ctx context.Context) SafeGoroutine {
     return NewSafeGoroutineWithTaskNum(ctx, defaultGoroutineNum)
 }
 
-// NewSafeGoroutineWithTaskNum new 一个最大 taskNum 个 task 并发执行的 SafeGoroutine
+// NewSafeGoroutineWithTaskNum new 一个最大 taskNum 个 task 并发执行的 SafeGoroutine。
+//
+// Deprecated: 请迁移至 github.com/Zzaniu/tool/safe-goroutine/v2。
 func NewSafeGoroutineWithTaskNum(ctx context.Context, taskNum int) SafeGoroutine {
+    if ctx == nil {
+        ctx = context.Background()
+    }
     if taskNum <= 0 {
         taskNum = defaultGoroutineNum
     } else if taskNum > maxGoroutineNum {

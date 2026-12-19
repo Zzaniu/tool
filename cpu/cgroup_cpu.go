@@ -4,14 +4,19 @@ import (
     "bufio"
     "errors"
     "os"
+    "runtime"
     "strconv"
     "strings"
+    "sync"
 
     pscpu "github.com/shirou/gopsutil/v3/cpu"
 )
 
 type (
     cgroupCPU struct {
+        mu        sync.Mutex
+        cg        *cgroup
+        sysUsage  func() (uint64, error)
         frequency uint64
         quota     float64
         cores     uint64
@@ -25,72 +30,104 @@ type (
     }
 )
 
-func newCgroupCPU() (cpu *cgroupCPU, err error) {
-    cores, err := pscpu.Counts(true)
-    if err != nil || cores == 0 {
-        var cpus []uint64
-        cpus, err = perCPUUsage()
-        if err != nil {
-            return nil, err
+func newCgroupCPU() (*cgroupCPU, error) {
+    cg, err := currentcGroup()
+    if err != nil {
+        return nil, err
+    }
+    cores, err := resolveCPUCores(cg, pscpu.Counts)
+    if err != nil {
+        return nil, err
+    }
+    return newCgroupCPUWithDeps(cg, cores, systemCPUUsage, cpuMaxFreq())
+}
+
+func resolveCPUCores(cg *cgroup, countFn func(bool) (int, error)) (uint64, error) {
+    if countFn != nil {
+        if cores, err := countFn(true); err == nil && cores > 0 {
+            return uint64(cores), nil
         }
-        cores = len(cpus)
+    }
+    if cg != nil && cg.Version() == 1 {
+        if cpus, err := cg.CPUAcctUsagePerCPU(); err == nil && len(cpus) > 0 {
+            return uint64(len(cpus)), nil
+        }
+    }
+    if cg != nil {
+        if sets, err := cg.CPUSetCPUs(); err == nil && len(sets) > 0 {
+            return uint64(len(sets)), nil
+        }
+    }
+    if cores := runtime.NumCPU(); cores > 0 {
+        return uint64(cores), nil
+    }
+    return 0, errors.New("unable to determine CPU core count")
+}
+
+func newCgroupCPUWithDeps(cg *cgroup, cores uint64, sysUsage func() (uint64, error), maxFreq uint64) (*cgroupCPU, error) {
+    if cg == nil || cores == 0 || sysUsage == nil {
+        return nil, errors.New("invalid cgroup CPU configuration")
     }
 
-    sets, err := cpuSets()
-    if err != nil {
-        return
+    quota := float64(cores)
+    if sets, err := cg.CPUSetCPUs(); err == nil && len(sets) > 0 {
+        quota = float64(len(sets))
     }
-    quota := float64(len(sets))
-    cq, err := cpuQuota()
-    if err == nil && cq != -1 {
-        var period uint64
-        if period, err = cpuPeriod(); err != nil {
-            return
-        }
+
+    if cq, period, err := cg.CPUQuotaAndPeriod(); err == nil && cq > 0 && period > 0 {
         limit := float64(cq) / float64(period)
-        if limit < quota {
+        if limit > 0 && limit < quota {
             quota = limit
         }
     }
-    maxFreq := cpuMaxFreq()
+    if quota <= 0 {
+        quota = float64(cores)
+    }
 
-    preSystem, err := systemCPUUsage()
+    preSystem, err := sysUsage()
     if err != nil {
-        return
+        return nil, err
     }
-    preTotal, err := totalCPUUsage()
+    preTotal, err := cg.CPUUsageNs()
     if err != nil {
-        return
+        return nil, err
     }
-    cpu = &cgroupCPU{
+
+    return &cgroupCPU{
+        cg:        cg,
+        sysUsage:  sysUsage,
         frequency: maxFreq,
         quota:     quota,
-        cores:     uint64(cores),
+        cores:     cores,
         preSystem: preSystem,
         preTotal:  preTotal,
-    }
-    return
+    }, nil
 }
 
 func (cpu *cgroupCPU) Usage() (u uint32, err error) {
-    var (
-        total  uint64
-        system uint64
-    )
-    total, err = totalCPUUsage()
+    cpu.mu.Lock()
+    defer cpu.mu.Unlock()
+
+    total, err := cpu.cg.CPUUsageNs()
     if err != nil {
-        return
+        return 0, err
     }
-    system, err = systemCPUUsage()
+    system, err := cpu.sysUsage()
     if err != nil {
-        return
+        return 0, err
     }
-    if system != cpu.preSystem {
-        u = uint32(float64((total-cpu.preTotal)*cpu.cores*1e3) / (float64(system-cpu.preSystem) * cpu.quota))
+
+    if system > cpu.preSystem && total >= cpu.preTotal && cpu.quota > 0 {
+        deltaTotal := total - cpu.preTotal
+        deltaSystem := system - cpu.preSystem
+        ratio := (float64(deltaTotal) * float64(cpu.cores) * 1e3) / (float64(deltaSystem) * cpu.quota)
+        if ratio > 0 {
+            u = uint32(ratio)
+        }
     }
     cpu.preSystem = system
     cpu.preTotal = total
-    return
+    return u, nil
 }
 
 func (cpu *cgroupCPU) Info() Info {
@@ -107,14 +144,7 @@ var ErrNoCFSLimit = errors.New("no quota limit")
 
 var clockTicksPerSecond = uint64(getClockTicks())
 
-// systemCPUUsage returns the host system's cpu usage in
-// nanoseconds. An error is returned if the format of the underlying
-// file does not match.
-//
-// Uses /proc/stat defined by POSIX. Looks for the cpu
-// statistics line and then sums up the first seven fields
-// provided. See man 5 proc for details on specific field
-// information.
+// systemCPUUsage returns the host system's cpu usage in nanoseconds.
 func systemCPUUsage() (usage uint64, err error) {
     var (
         line string
@@ -123,17 +153,16 @@ func systemCPUUsage() (usage uint64, err error) {
     if f, err = os.Open("/proc/stat"); err != nil {
         return
     }
-    bufReader := bufio.NewReaderSize(nil, 128)
-    defer func() {
-        bufReader.Reset(nil)
-        f.Close()
-    }()
-    bufReader.Reset(f)
+    bufReader := bufio.NewReaderSize(f, 128)
+    defer f.Close()
     for err == nil {
         if line, err = bufReader.ReadString('\n'); err != nil {
             return
         }
         parts := strings.Fields(line)
+        if len(parts) == 0 {
+            continue
+        }
         switch parts[0] {
         case "cpu":
             if len(parts) < 8 {
@@ -156,46 +185,6 @@ func systemCPUUsage() (usage uint64, err error) {
     return
 }
 
-func totalCPUUsage() (usage uint64, err error) {
-    var cg *cgroup
-    if cg, err = currentcGroup(); err != nil {
-        return
-    }
-    return cg.CPUAcctUsage()
-}
-
-func perCPUUsage() (usage []uint64, err error) {
-    var cg *cgroup
-    if cg, err = currentcGroup(); err != nil {
-        return
-    }
-    return cg.CPUAcctUsagePerCPU()
-}
-
-func cpuSets() (sets []uint64, err error) {
-    var cg *cgroup
-    if cg, err = currentcGroup(); err != nil {
-        return
-    }
-    return cg.CPUSetCPUs()
-}
-
-func cpuQuota() (quota int64, err error) {
-    var cg *cgroup
-    if cg, err = currentcGroup(); err != nil {
-        return
-    }
-    return cg.CPUCFSQuotaUs()
-}
-
-func cpuPeriod() (peroid uint64, err error) {
-    var cg *cgroup
-    if cg, err = currentcGroup(); err != nil {
-        return
-    }
-    return cg.CPUCFSPeriodUs()
-}
-
 func cpuFreq() uint64 {
     lines, err := readLines("/proc/cpuinfo")
     if err != nil {
@@ -209,7 +198,6 @@ func cpuFreq() uint64 {
         key := strings.TrimSpace(fields[0])
         value := strings.TrimSpace(fields[1])
         if key == "cpu MHz" || key == "clock" {
-            // treat this as the fallback value, thus we ignore error
             if t, err := strconv.ParseFloat(strings.Replace(value, "MHz", "", 1), 64); err == nil {
                 return uint64(t * 1000.0 * 1000.0)
             }
@@ -224,7 +212,6 @@ func cpuMaxFreq() uint64 {
     if err != nil {
         return feq
     }
-    // override the max freq from /proc/cpuinfo
     cfeq, err := parseUint(data)
     if err == nil {
         feq = cfeq
@@ -232,15 +219,6 @@ func cpuMaxFreq() uint64 {
     return feq
 }
 
-// GetClockTicks get the OS's ticks per second
 func getClockTicks() int {
-    // TODO figure out a better alternative for platforms where we're missing cgo
-    //
-    // TODO Windows. This could be implemented using Win32 QueryPerformanceFrequency().
-    // https://msdn.microsoft.com/en-us/library/windows/desktop/ms644905(v=vs.85).aspx
-    //
-    // An example of its usage can be found here.
-    // https://msdn.microsoft.com/en-us/library/windows/desktop/dn553408(v=vs.85).aspx
-
     return 100
 }

@@ -22,6 +22,7 @@ type delayedDeleter struct {
 
     mu          sync.RWMutex
     closed      bool
+    abortErr    error
     queue       chan delayedDeleteTask
     baseCtx     context.Context
     baseCancel  context.CancelFunc
@@ -103,10 +104,10 @@ func (d *delayedDeleter) runWorker() {
 
         execCtx, cancel := context.WithTimeout(d.baseCtx, d.timeout)
         err := d.exec(execCtx, task.keys)
-        cancel()
         if err != nil {
-            d.reportError(execCtx, err)
+            d.reportError(context.WithoutCancel(execCtx), err)
         }
+        cancel()
     }
 }
 
@@ -129,10 +130,19 @@ func (d *delayedDeleter) Close(ctx context.Context) error {
 
     select {
     case <-d.workersDone:
-        return nil
+        d.mu.Lock()
+        err := d.abortErr
+        d.mu.Unlock()
+        return err
     case <-ctx.Done():
+        err := ctx.Err()
+        d.mu.Lock()
+        if d.abortErr == nil {
+            d.abortErr = err
+        }
+        d.mu.Unlock()
         d.baseCancel()
-        return ctx.Err()
+        return err
     }
 }
 
