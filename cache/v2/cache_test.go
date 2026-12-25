@@ -51,13 +51,13 @@ func (s *stubCache) MGet(_ context.Context, keys ...string) (map[string]Item, er
     return res, nil
 }
 
-func (s *stubCache) Del(_ context.Context, key string) (bool, error) {
+func (s *stubCache) Del(_ context.Context, key string, _ ...DelOpts) (bool, error) {
     _, ok := s.data[key]
     delete(s.data, key)
     return ok, nil
 }
 
-func (s *stubCache) MDel(_ context.Context, keys ...string) (int64, error) {
+func (s *stubCache) MDel(_ context.Context, keys []string, _ ...DelOpts) (int64, error) {
     var n int64
     for _, k := range keys {
         if _, ok := s.data[k]; ok {
@@ -106,6 +106,16 @@ func TestCallOptions(t *testing.T) {
     }
     if !opt.FallbackOnCacheErr {
         t.Fatalf("FallbackOnCacheErr = %v, want true", opt.FallbackOnCacheErr)
+    }
+
+    delOpt := DelOption{Delay: 500 * time.Millisecond}
+    WithDeleteDelay(200 * time.Millisecond)(&delOpt)
+    if delOpt.Delay != 200*time.Millisecond {
+        t.Fatalf("DelOption.Delay = %v, want 200ms", delOpt.Delay)
+    }
+    WithDeleteDelay(0)(&delOpt)
+    if delOpt.Delay != 0 {
+        t.Fatalf("DelOption.Delay = %v, want 0", delOpt.Delay)
     }
 }
 

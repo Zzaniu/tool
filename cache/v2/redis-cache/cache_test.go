@@ -324,6 +324,10 @@ func toInt64(v any) (int64, error) {
     }
 }
 
+func unexpectedLoader(context.Context) (string, error) {
+    return "", errors.New("unexpected loader call on cache hit")
+}
+
 func TestValidationAndNilSafety(t *testing.T) {
     ctx := context.Background()
     noopLoader := func(context.Context) (string, error) { return "v", nil }
@@ -341,7 +345,7 @@ func TestValidationAndNilSafety(t *testing.T) {
     if _, err := nilClientCache.Del(ctx, "k"); !errors.Is(err, cache.ErrInvalidClient) {
         t.Fatalf("nil client Del = %v", err)
     }
-    if _, err := nilClientCache.MDel(ctx, "k"); !errors.Is(err, cache.ErrInvalidClient) {
+    if _, err := nilClientCache.MDel(ctx, []string{"k"}); !errors.Is(err, cache.ErrInvalidClient) {
         t.Fatalf("nil client MDel = %v", err)
     }
 
@@ -360,7 +364,7 @@ func TestValidationAndNilSafety(t *testing.T) {
     if _, err := c.Del(nil, "k"); !errors.Is(err, cache.ErrInvalidContext) {
         t.Fatalf("nil ctx Del = %v", err)
     }
-    if _, err := c.MDel(nil, "k"); !errors.Is(err, cache.ErrInvalidContext) {
+    if _, err := c.MDel(nil, []string{"k"}); !errors.Is(err, cache.ErrInvalidContext) {
         t.Fatalf("nil ctx MDel = %v", err)
     }
     if err := c.Close(nil); !errors.Is(err, cache.ErrInvalidContext) {
@@ -424,7 +428,7 @@ func TestTypedNilClientReturnsInvalidClient(t *testing.T) {
     if _, err := rc.Del(ctx, "k"); !errors.Is(err, cache.ErrInvalidClient) {
         t.Fatalf("typed-nil Del = %v, want ErrInvalidClient", err)
     }
-    if _, err := rc.MDel(ctx, "k"); !errors.Is(err, cache.ErrInvalidClient) {
+    if _, err := rc.MDel(ctx, []string{"k"}); !errors.Is(err, cache.ErrInvalidClient) {
         t.Fatalf("typed-nil MDel = %v, want ErrInvalidClient", err)
     }
     if err := rc.Close(ctx); err != nil {
@@ -458,10 +462,7 @@ func TestGetHitMissSetAndLegacySentinelValue(t *testing.T) {
     if err := c.Set(ctx, "k2", "hello", cache.WithTimeout(5*time.Second), cache.WithRandomTimeout(0)); err != nil {
         t.Fatalf("Set failed: %v", err)
     }
-    if got, err := c.Get(ctx, "k2", func(context.Context) (string, error) {
-        t.Fatal("loader should not be called on cache hit")
-        return "", nil
-    }); err != nil || got != "hello" {
+    if got, err := c.Get(ctx, "k2", unexpectedLoader); err != nil || got != "hello" {
         t.Fatalf("Get after Set = %q, %v", got, err)
     }
 
@@ -530,10 +531,7 @@ func TestGetSetNXDoesNotOverwriteConcurrentSet(t *testing.T) {
         t.Fatalf("slow Get err = %v, want ErrNotFound", nfErr)
     }
     // Subsequent Get must see the real value instead of ErrNotFound placeholder.
-    got, err := c.Get(ctx, "race-nf", func(context.Context) (string, error) {
-        t.Fatal("loader should not be called; real value should remain cached")
-        return "", nil
-    })
+    got, err := c.Get(ctx, "race-nf", unexpectedLoader)
     if err != nil || got != "newly-created" {
         t.Fatalf("subsequent Get = %q, %v; want newly-created, nil", got, err)
     }
@@ -1031,10 +1029,7 @@ func TestNotFoundCachingAndPlaceholderConflict(t *testing.T) {
     if err := cNoPlaceholder.Set(ctx, "literal-default", DefaultNotFoundPlaceholder); err != nil {
         t.Fatalf("Set with disabled placeholder failed: %v", err)
     }
-    got, err := cNoPlaceholder.Get(ctx, "literal-default", func(context.Context) (string, error) {
-        t.Fatal("should hit cache")
-        return "", nil
-    })
+    got, err := cNoPlaceholder.Get(ctx, "literal-default", unexpectedLoader)
     if err != nil || got != DefaultNotFoundPlaceholder {
         t.Fatalf("Get with disabled placeholder = %q, %v", got, err)
     }
@@ -1149,16 +1144,16 @@ func TestDelNoSingleflightAndMDelChunking(t *testing.T) {
     store.beforeCmd = nil
 
     // MDel empty, invalid, dedup, chunking
-    if n, err := c.MDel(ctx); err != nil || n != 0 {
+    if n, err := c.MDel(ctx, nil); err != nil || n != 0 {
         t.Fatalf("empty MDel = %d, %v", n, err)
     }
-    if _, err := c.MDel(ctx, "a", ""); !errors.Is(err, cache.ErrInvalidKey) {
+    if _, err := c.MDel(ctx, []string{"a", ""}); !errors.Is(err, cache.ErrInvalidKey) {
         t.Fatalf("MDel empty key = %v", err)
     }
     store.setRaw("d1", "1", time.Minute)
     store.setRaw("d2", "2", time.Minute)
     store.setRaw("d3", "3", time.Minute)
-    n, err := c.MDel(ctx, "d1", "d2", "d1", "d3", "d-missing")
+    n, err := c.MDel(ctx, []string{"d1", "d2", "d1", "d3", "d-missing"})
     if err != nil || n != 3 {
         t.Fatalf("MDel = %d, %v, want 3", n, err)
     }
@@ -1190,7 +1185,7 @@ func TestCloseRejectsSubsequentOperations(t *testing.T) {
     if _, err := c.Del(ctx, "k"); !errors.Is(err, cache.ErrClosed) {
         t.Fatalf("Del after Close = %v, want ErrClosed", err)
     }
-    if _, err := c.MDel(ctx, "k"); !errors.Is(err, cache.ErrClosed) {
+    if _, err := c.MDel(ctx, []string{"k"}); !errors.Is(err, cache.ErrClosed) {
         t.Fatalf("MDel after Close = %v, want ErrClosed", err)
     }
 
@@ -1355,6 +1350,7 @@ func TestDelayedDeleteOnErrorReceivesUncanceledCtxAndConcurrentCloseAbort(t *tes
     }
     c1 := NewRedisCache(client,
         WithDelayedDoubleDelete(15*time.Millisecond),
+        WithDelayedDeleteMaxRetries(0),
         WithOnError(func(cbCtx context.Context, err error) {
             if cbCtx.Err() != nil {
                 cbCtxErr.Store(cbCtx.Err())
@@ -1431,7 +1427,7 @@ func TestMDelPartialFailureCountsAndEnqueuesSucceededKeys(t *testing.T) {
         WithOnError(nil),
     )
 
-    deleted, err := c.MDel(ctx, "A", "B", "C", "D")
+    deleted, err := c.MDel(ctx, []string{"A", "B", "C", "D"})
     if !errors.Is(err, midErr) {
         t.Fatalf("MDel err = %v, want %v", err, midErr)
     }

@@ -30,13 +30,21 @@ const (
     redisOK           = "OK"
     redisBulkNum      = 100
     redisExpireBase   = 10
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     TenMinute         = time.Minute * 10
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     ThirtyMinute      = time.Minute * 30
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     OneHour           = time.Hour
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     TwelveHour        = time.Hour * 12
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     OneDay            = OneHour * 24
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     ThreeDay          = OneDay * 3
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     SevenDay          = OneDay * 7
+    // Deprecated: 请迁移至 github.com/Zzaniu/tool/cache/v2/redis-cache。
     SevenDayInt       = 60 * 60 * 24 * 7
     placeholderTime   = time.Minute
     redisGetScriptStr = `local ret = redis.call("GET", KEYS[1])

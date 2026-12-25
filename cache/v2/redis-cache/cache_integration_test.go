@@ -58,10 +58,7 @@ func TestRedisCacheIntegration(t *testing.T) {
     if err != nil || v != "val-1" {
         t.Fatalf("Get miss = %q, %v", v, err)
     }
-    v, err = c.Get(ctx, k1, func(context.Context) (string, error) {
-        t.Fatal("loader should not run on hit")
-        return "", nil
-    })
+    v, err = c.Get(ctx, k1, unexpectedLoader)
     if err != nil || v != "val-1" {
         t.Fatalf("Get hit = %q, %v", v, err)
     }
@@ -70,10 +67,7 @@ func TestRedisCacheIntegration(t *testing.T) {
     if _, err := c.Get(ctx, k2, func(context.Context) (string, error) { return "", cache.ErrNotFound }); !errors.Is(err, cache.ErrNotFound) {
         t.Fatalf("Get NotFound = %v", err)
     }
-    if _, err := c.Get(ctx, k2, func(context.Context) (string, error) {
-        t.Fatal("loader should not run when NotFound placeholder is cached")
-        return "", nil
-    }); !errors.Is(err, cache.ErrNotFound) {
+    if _, err := c.Get(ctx, k2, unexpectedLoader); !errors.Is(err, cache.ErrNotFound) {
         t.Fatalf("Get cached NotFound = %v", err)
     }
 

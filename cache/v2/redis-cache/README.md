@@ -21,17 +21,19 @@
 - **故障策略与默认告警**：
   - 回源成功后写回 Redis 失败：不丢弃已获取的数据，正常返回业务值并通过 `onError` 上报错误；
   - 读取 Redis 失败：默认直接返回错误防止 DB 雪崩，可通过 `WithFallbackOnCacheError(true)` 按实例或单次调用开启降级回源；
-  - 未配置 `WithOnError` 时，默认使用标准库 `slog.Default().WarnContext` 输出告警（只记录错误，不打印业务 value）；传入 `WithOnError(nil)` 可显式关闭默认日志输出。
+  - 未配置 `WithOnError` 时，默认使用标准库 `slog.Default().WarnContext` 输出告警（只记录错误，不打印业务 value）；传入 `WithOnError(nil)` 可显式关闭默认日志输出。注意 `onError` 由调用协程或延迟双删 worker 同步执行，回调内请勿阻塞等待当前缓存实例的 `Close`。
 - **可选空值防穿透（`ErrNotFound`）**：
   - 默认关闭（`NotFoundTTL == 0`）。开启后 `loader` 返回 `cache.ErrNotFound` 时以 `SetNX` 写入短 TTL 空占位符（默认 `DefaultNotFoundPlaceholder`，可通过 `WithNotFoundPlaceholder` 自定义，传 `""` 禁用）。
   - 正常业务值原样明文存储；若写入值与占位符冲突，`Set` 返回 `cache.ErrPlaceholderConflict`，`Get` 跳过回写并通过 `onError` 上报。
 - **结构化批量操作（Cluster 兼容）**：
   - `MGet` 返回 `map[string]cache.Item`，明确区分 `Hit()` / `Miss()` / `NotFound()`；自动去重、自动按 `batchSize` 分批，底层采用 Pipeline 兼容单机与 Redis Cluster。作为只读操作，任一 key/批次失败时返回 `(nil, err)`，防止调用方误用残缺结果。
-  - `MDel` 自动去重与分批删除，返回已确认删除的数量；中途某条命令失败时仍会统计本批其余已确认删除的数量并对执行成功的 key（含返回 0）投递延迟双删，网络异常导致结果未知时计数仅覆盖已确认部分。
-- **可选异步延迟双删与 `Close(ctx)` 生命周期**：
-  - 延迟双删默认关闭（不启动任何后台协程）。**注意**：若业务写路径为“更新 DB → `Del`”且未开启延迟双删，在并发慢回源场景下，`Get` 的 `SetNX` 仍可能将旧值写回并驻留至 TTL 到期；此类写路径建议开启 `WithDelayedDoubleDelete(delay)`（`delay` 应大于常规 DB 回源耗时）或配置较短默认 TTL。
-  - 开启延迟双删后，只要首次 `Del`/`MDel` 命令执行成功即向有界队列投递二次删除任务（即使本次 `deleted == 0` 也会入队，用于清理“原本无缓存、在途慢回源即将写入旧值”的竞态窗口）；队列满时非阻塞丢弃并通过 `onError` 上报 `cache.ErrDelayedQueueFull`。
-  - `Close(ctx)` 关闭当前缓存实例并等待后台延迟双删队列排空（不会关闭外部传入的 `redis.Cmdable`）；若在排空完成前触发 `ctx` 超时/取消，会立即中止并丢弃队列中剩余的未执行延迟删除任务并返回 `ctx.Err()`（请为 `Close` 预留大于 `delay` 的超时时间，避免并发使用短超时 `Close` 中止正常排空）。关闭后再次调用 `Get`/`Set`/`MGet`/`Del`/`MDel` 均直接返回 `cache.ErrClosed`。
+  - `MDel(ctx, keys, opts...)` 接收切片参数，自动去重与分批删除，返回已确认删除的数量；中途某条命令失败时仍会统计本批其余已确认删除的数量并对执行成功的 key（含返回 0）投递延迟双删，网络异常导致结果未知时计数仅覆盖已确认部分。
+- **可选异步延迟双删（小顶堆调度）与 `Close(ctx)` 生命周期**：
+  - 延迟双删默认关闭（0 后台协程）。**强约束**：未在 `NewRedisCache` 显式开启 `WithDelayedDoubleDelete(delay > 0)` 时，单次 `Del`/`MDel` 传入正延迟 `cache.WithDeleteDelay(d)` 会直接返回 `cache.ErrDelayedDeleteDisabled`（不触碰 Redis）；延迟双删设有通用防误用上限 `cache.MaxDelayedDeleteDelay`（`30s`），单次传 `< 0` 或 `> 30s` 返回 `cache.ErrInvalidDelay`，实例级配置超过 `30s` 自动截断为 `30s`。开启后单次传 `cache.WithDeleteDelay(0)` 可跳过本次双删（不取消堆中已有任务）。
+  - **调度与合并**：内部采用“单调度协程 + 索引小顶堆 + Worker 池”，支持单次动态延迟、堆内同 key 去重合并（正常等待取较晚时间，失败退避态由新删除直接覆盖并重置轮次；去重仅覆盖堆内条目）以及固定 `5ms` 内部微批合并窗口（绝不提前删，按 `batchSize` 打包走 Pipeline）。
+  - **容量与重试**：`WithDelayedDeleteQueueSize`（默认 `1024`）按**堆中唯一 key 数量**计数；堆满时已有 key 仍可合并更新，超容新 key 非阻塞丢弃并回调 `onError` 上报 `cache.ErrDelayedQueueFull`（不影响首次 `MDel` 的删除计数）。默认开启保守重试（`WithDelayedDeleteMaxRetries` 默认 `3`，传入 `WithDelayedDeleteMaxRetries(0)` 可关闭重试；`WithDelayedDeleteRetryBackoff` 默认 `100ms`～`5s` 等抖动指数退避，仅在 `base > 0` 时生效，传 `0` 会忽略），仅最终重试耗尽或重试回填遇堆满时汇总回调 `onError`。
+  - **写路径提示**：若业务写路径为“更新 DB → `Del`”且未开启延迟双删，在并发慢回源场景下，`Get` 的 `SetNX` 仍可能将旧值写回并驻留至 TTL 到期；此类写路径建议开启 `WithDelayedDoubleDelete(delay)` 或配置较短默认 TTL。
+  - **`Close(ctx)` 排空与中止**：`Close(ctx)` 关闭当前缓存实例并排空关闭前已接收入堆的延迟双删任务及其后续重试（不关闭外部 `redis.Cmdable`）；与 `Close` 并发完成的首次删除撞上已关闭状态时会静默丢弃二次删除，如需完整排空请先**停止接收新写入 → 等待已在途的 `Del`/`MDel` 返回 → 再调用 `Close`**。`WithDelayedDeleteTimeout`（默认 `2s`）设置的是每次后台执行传入 `redis.Cmdable` 的上下文期限，底层网络读写是否遵守该期限取决于外部 `go-redis` 客户端配置（例如 `ContextTimeoutEnabled`、`ReadTimeout`/`WriteTimeout` 与客户端自身重试）。在每次执行均能于 `2s` 内返回的前提下，以示例延迟 `500ms`、默认最多重试 `3` 次为例，单批最坏耗时约 `9.2s` 外加微批等待（不含多批排队与回调耗时），请按停机预算为 `Close` 设置超时；若排空前 `ctx` 超时/取消，`Close` 会立即触发取消并返回 `ctx.Err()`（后台协程在 `batchCh` 关闭、在途 Redis 操作响应取消且同步 `onError` 返回后退出）。注意 `Close` 返回 `nil` 仅表示排空流程正常结束，期间已耗尽重试的失败任务仍通过 `onError` 上报。关闭后再次调用 `Get`/`Set`/`MGet`/`Del`/`MDel` 均直接返回 `cache.ErrClosed`。
 
 ## 使用示例
 
@@ -51,15 +53,23 @@ c := redis_cache.NewRedisCache(
     redis_cache.WithDefaultRandomTimeout(5*time.Minute),
     redis_cache.WithNotFoundTTL(30*time.Second),
     redis_cache.WithDelayedDoubleDelete(500*time.Millisecond),
+    redis_cache.WithDelayedDeleteMaxRetries(3),
     redis_cache.WithOnError(func(ctx context.Context, err error) {
         log.Printf("cache non-fatal error: %v", err)
     }),
 )
 defer func() {
-    closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+    // 5s 为停机等待预算示例；若遇到连续 Redis 超时可能提前中止排空并返回 ctx.Err()
+    closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
     defer cancel()
-    _ = c.Close(closeCtx)
+    if err := c.Close(closeCtx); err != nil {
+        log.Printf("cache close incomplete: %v", err)
+    }
 }()
+
+// 单次删除（可按需覆盖本次延迟或传 0 跳过本次双删）
+_, _ = c.Del(ctx, "user:1", cache.WithDeleteDelay(2*time.Second))
+_, _ = c.MDel(ctx, []string{"user:1", "user:2"})
 
 // 字符串读写
 val, err := c.Get(ctx, "user:1", func(loadCtx context.Context) (string, error) {

@@ -36,6 +36,9 @@ const (
     defaultDelayedQueueSize    = 1024
     defaultDelayedWorkers      = 1
     defaultDelayedDeleteTimout = 2 * time.Second
+    defaultDelayedMaxRetries   = 3
+    defaultDelayedRetryBase    = 100 * time.Millisecond
+    defaultDelayedRetryMax     = 5 * time.Second
 )
 
 // Option 用于配置 redisCache 实例级参数。
@@ -54,6 +57,9 @@ type config struct {
     delayedQueueSize     int
     delayedWorkers       int
     delayedDeleteTimeout time.Duration
+    delayedMaxRetries    int
+    delayedRetryBase     time.Duration
+    delayedRetryMax      time.Duration
 }
 
 func defaultOnError(ctx context.Context, err error) {
@@ -80,6 +86,9 @@ func defaultConfig() config {
         delayedQueueSize:     defaultDelayedQueueSize,
         delayedWorkers:       defaultDelayedWorkers,
         delayedDeleteTimeout: defaultDelayedDeleteTimout,
+        delayedMaxRetries:    defaultDelayedMaxRetries,
+        delayedRetryBase:     defaultDelayedRetryBase,
+        delayedRetryMax:      defaultDelayedRetryMax,
     }
 }
 
@@ -148,15 +157,16 @@ func WithOnError(fn func(ctx context.Context, err error)) Option {
     }
 }
 
-// WithDelayedDoubleDelete 开启异步延迟双删并设置二次删除延迟；<= 0 表示关闭（默认关闭）。
+// WithDelayedDoubleDelete 开启异步延迟双删并设置默认二次删除延迟；<= 0 表示关闭（默认关闭）。
+// 超过 cache.MaxDelayedDeleteDelay（30s）时自动截断为 cache.MaxDelayedDeleteDelay。
 // 开启后请在应用退出时调用 Close(ctx) 排空队列并释放后台协程。
 func WithDelayedDoubleDelete(delay time.Duration) Option {
     return func(c *config) {
-        c.delayedDeleteDelay = delay
+        c.delayedDeleteDelay = min(delay, cache.MaxDelayedDeleteDelay)
     }
 }
 
-// WithDelayedDeleteQueueSize 设置延迟双删有界队列容量（默认 1024）。
+// WithDelayedDeleteQueueSize 设置延迟双删有界堆允许同时排队的唯一 key 数量上限（默认 1024）。
 func WithDelayedDeleteQueueSize(size int) Option {
     return func(c *config) {
         if size > 0 {
@@ -174,11 +184,36 @@ func WithDelayedDeleteWorkers(n int) Option {
     }
 }
 
-// WithDelayedDeleteTimeout 设置单次异步二次删除的 Redis 操作超时（默认 2s）。
+// WithDelayedDeleteTimeout 设置单次异步二次删除传入 redis.Cmdable 的上下文期限（默认 2s）。
+// 底层网络读写是否受该期限约束取决于外部 Redis 客户端配置（如 go-redis 的 ContextTimeoutEnabled、读写超时与重试设置）。
 func WithDelayedDeleteTimeout(d time.Duration) Option {
     return func(c *config) {
         if d > 0 {
             c.delayedDeleteTimeout = d
+        }
+    }
+}
+
+// WithDelayedDeleteMaxRetries 设置延迟双删失败时的最大重试次数（默认 3）；0 表示关闭重试。
+func WithDelayedDeleteMaxRetries(n int) Option {
+    return func(c *config) {
+        if n >= 0 {
+            c.delayedMaxRetries = n
+        }
+    }
+}
+
+// WithDelayedDeleteRetryBackoff 设置延迟双删失败重试的初始退避与最大退避上限（默认 100ms / 5s）。
+// base > 0 时生效；若 max < base 则自动对齐为 base。
+func WithDelayedDeleteRetryBackoff(base, max time.Duration) Option {
+    return func(c *config) {
+        if base > 0 {
+            c.delayedRetryBase = base
+            if max < base {
+                c.delayedRetryMax = base
+            } else {
+                c.delayedRetryMax = max
+            }
         }
     }
 }
@@ -213,14 +248,7 @@ func NewRedisCache(client redis.Cmdable, opts ...Option) cache.Cache {
     }
 
     if cfg.delayedDeleteDelay > 0 && client != nil {
-        r.delayed = newDelayedDeleter(
-            cfg.delayedDeleteDelay,
-            cfg.delayedDeleteTimeout,
-            cfg.delayedQueueSize,
-            cfg.delayedWorkers,
-            r.execDelChunk,
-            cfg.onError,
-        )
+        r.delayed = newDelayedDeleter(cfg, r.execDelChunk)
     }
 
     return r
@@ -380,12 +408,16 @@ func (r *redisCache) MGet(ctx context.Context, keys ...string) (map[string]cache
     return result, nil
 }
 
-func (r *redisCache) Del(ctx context.Context, key string) (bool, error) {
+func (r *redisCache) Del(ctx context.Context, key string, opts ...cache.DelOpts) (bool, error) {
     if err := r.checkReady(ctx); err != nil {
         return false, err
     }
     if key == "" {
         return false, cache.ErrInvalidKey
+    }
+    delay, err := r.resolveDelDelay(opts...)
+    if err != nil {
+        return false, err
     }
 
     deleted, err := r.client.Del(ctx, key).Result()
@@ -393,8 +425,8 @@ func (r *redisCache) Del(ctx context.Context, key string) (bool, error) {
         return false, fmt.Errorf("redis cache del %q: %w", key, err)
     }
 
-    if r.delayed != nil {
-        r.delayed.Enqueue(ctx, []string{key})
+    if delay > 0 {
+        r.delayed.Enqueue(ctx, []string{key}, delay)
     }
     return deleted > 0, nil
 }
@@ -402,8 +434,12 @@ func (r *redisCache) Del(ctx context.Context, key string) (bool, error) {
 // MDel 批量删除缓存 key，返回已确认删除的数量。
 // 中途出错时仍会累计本批其余已确认删除的数量并对执行成功的 key（含返回 0）投递延迟双删；
 // 若网络异常导致部分命令结果未知，计数仅覆盖已确认的结果。
-func (r *redisCache) MDel(ctx context.Context, keys ...string) (int64, error) {
+func (r *redisCache) MDel(ctx context.Context, keys []string, opts ...cache.DelOpts) (int64, error) {
     if err := r.checkReady(ctx); err != nil {
+        return 0, err
+    }
+    delay, err := r.resolveDelDelay(opts...)
+    if err != nil {
         return 0, err
     }
     if len(keys) == 0 {
@@ -420,10 +456,10 @@ func (r *redisCache) MDel(ctx context.Context, keys ...string) (int64, error) {
         end := min(start+r.cfg.batchSize, len(uniqueKeys))
         chunk := uniqueKeys[start:end]
 
-        deleted, succeeded, chunkErr := r.delChunk(ctx, chunk, r.delayed != nil)
+        deleted, succeeded, chunkErr := r.delChunk(ctx, chunk, delay > 0)
         totalDeleted += deleted
-        if r.delayed != nil && len(succeeded) > 0 {
-            r.delayed.Enqueue(ctx, succeeded)
+        if delay > 0 && len(succeeded) > 0 {
+            r.delayed.Enqueue(ctx, succeeded, delay)
         }
         if chunkErr != nil {
             return totalDeleted, chunkErr
@@ -477,6 +513,7 @@ func (r *redisCache) delChunk(ctx context.Context, keys []string, collectSucceed
     }
     if firstErr == nil && execErr != nil {
         firstErr = fmt.Errorf("redis cache mdel pipeline: %w", execErr)
+        succeeded = nil
     }
     return total, succeeded, firstErr
 }
@@ -523,6 +560,25 @@ func (r *redisCache) resolveOptions(opts ...cache.Opts) (cache.CallOption, error
     }
 
     return callOpt, nil
+}
+
+func (r *redisCache) resolveDelDelay(opts ...cache.DelOpts) (time.Duration, error) {
+    var opt cache.DelOption
+    if r.delayed != nil {
+        opt.Delay = r.cfg.delayedDeleteDelay
+    }
+    for _, o := range opts {
+        if o != nil {
+            o(&opt)
+        }
+    }
+    if opt.Delay < 0 || opt.Delay > cache.MaxDelayedDeleteDelay {
+        return 0, fmt.Errorf("%w: delay must be in [0, %v]", cache.ErrInvalidDelay, cache.MaxDelayedDeleteDelay)
+    }
+    if opt.Delay > 0 && r.delayed == nil {
+        return 0, cache.ErrDelayedDeleteDisabled
+    }
+    return opt.Delay, nil
 }
 
 func (r *redisCache) isNotFoundPlaceholder(val string) bool {

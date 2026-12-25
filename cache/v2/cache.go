@@ -6,6 +6,9 @@ import (
     "time"
 )
 
+// MaxDelayedDeleteDelay 是延迟双删允许的最大延迟时长（通用防误用上限）。
+const MaxDelayedDeleteDelay = 30 * time.Second
+
 var (
     // ErrNotFound 表示数据源中不存在目标记录，可用于配合 NotFoundTTL 防止缓存穿透。
     ErrNotFound = errors.New("cache: not found")
@@ -19,11 +22,15 @@ var (
     ErrInvalidLoader = errors.New("cache: nil loader")
     // ErrInvalidTTL 表示过期时间、随机抖动或空值缓存时长配置不合法。
     ErrInvalidTTL = errors.New("cache: invalid ttl")
+    // ErrInvalidDelay 表示单次删除传入的延迟双删时长不合法（小于 0 或超过 MaxDelayedDeleteDelay）。
+    ErrInvalidDelay = errors.New("cache: invalid delete delay")
+    // ErrDelayedDeleteDisabled 表示缓存实例未开启延迟双删，但单次删除传入了大于 0 的延迟时长。
+    ErrDelayedDeleteDisabled = errors.New("cache: delayed double delete is disabled")
     // ErrInvalidCodec 表示编解码器为 nil。
     ErrInvalidCodec = errors.New("cache: nil codec")
     // ErrPlaceholderConflict 表示业务写入值与 NotFound 占位符冲突。
     ErrPlaceholderConflict = errors.New("cache: value conflicts with not-found placeholder")
-    // ErrDelayedQueueFull 表示异步延迟双删队列已满，本次二次删除任务被丢弃。
+    // ErrDelayedQueueFull 表示异步延迟双删队列已满，部分二次删除任务被丢弃。
     ErrDelayedQueueFull = errors.New("cache: delayed delete queue is full")
     // ErrClosed 表示缓存实例已关闭，不再接受新的读写删请求。
     ErrClosed = errors.New("cache: instance is closed")
@@ -75,6 +82,14 @@ type (
     // Opts 修改单次 Get/Set 的调用选项。
     Opts func(*CallOption)
 
+    // DelOption 描述单次 Del/MDel 调用可覆盖的参数。
+    DelOption struct {
+        Delay time.Duration
+    }
+
+    // DelOpts 修改单次 Del/MDel 的调用选项。
+    DelOpts func(*DelOption)
+
     // Cache 定义基于字符串的缓存抽象。
     Cache interface {
         // Get 优先读缓存，未命中时合并同 key 并发回源并回写缓存。
@@ -90,11 +105,11 @@ type (
         MGet(ctx context.Context, keys ...string) (map[string]Item, error)
 
         // Del 删除单个缓存 key，返回删除前该 key 是否存在。
-        Del(ctx context.Context, key string) (bool, error)
+        Del(ctx context.Context, key string, opts ...DelOpts) (bool, error)
 
         // MDel 批量删除缓存 key，返回实际删除的 key 数量。
         // 由于删除具有不可逆副作用，中途出错时返回已删除的部分数量及错误。
-        MDel(ctx context.Context, keys ...string) (int64, error)
+        MDel(ctx context.Context, keys []string, opts ...DelOpts) (int64, error)
 
         // Close 关闭缓存实例并排空后台异步任务（如延迟双删队列），但不关闭外部传入的底层客户端。
         // 关闭后调用 Get/Set/MGet/Del/MDel 将统一返回 ErrClosed。
@@ -129,5 +144,15 @@ func WithNotFoundTTL(ttl time.Duration) Opts {
 func WithFallbackOnCacheError(enable bool) Opts {
     return func(opt *CallOption) {
         opt.FallbackOnCacheErr = enable
+    }
+}
+
+// WithDeleteDelay 覆盖本次删除的延迟双删等待时长：
+// (0, MaxDelayedDeleteDelay] 表示按指定时长执行延迟双删（需实例已开启延迟双删）；
+// 0 表示本次跳过延迟双删（不取消堆中已有的旧任务）；
+// < 0 或 > MaxDelayedDeleteDelay 将返回 ErrInvalidDelay。
+func WithDeleteDelay(delay time.Duration) DelOpts {
+    return func(opt *DelOption) {
+        opt.Delay = delay
     }
 }
